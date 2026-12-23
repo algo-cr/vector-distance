@@ -123,11 +123,29 @@ describe VectorDistance do
 
         # Pointer Float32 kernels (Float32 accumulation)
         VectorDistance.dot_product_f32_ptr(a32.to_unsafe, b32.to_unsafe, len).to_f64.should be_close(ref_dot, 1e-3)
+        VectorDistance.norm_sq_f32_ptr(a32.to_unsafe, len).to_f64.should be_close(ref_norm * ref_norm, 1e-3)
         VectorDistance.l2_squared_f32_ptr(a32.to_unsafe, b32.to_unsafe, len).to_f64.should be_close(ref_l2_sq, 1e-3)
         VectorDistance.l1_distance_f32_ptr(a32.to_unsafe, b32.to_unsafe, len).to_f64.should be_close(ref_l1, 1e-3)
         VectorDistance.hamming_distance_f32_ptr(a32.to_unsafe, b32.to_unsafe, len).to_f64.should eq(ref_hamming)
         VectorDistance.chebyshev_distance_f32_ptr(a32.to_unsafe, b32.to_unsafe, len).to_f64.should be_close(ref_cheb, 1e-6)
         VectorDistance.norm_f32_ptr(a32.to_unsafe, len).should be_close(ref_norm, 1e-3)
+
+        # Batched 4-way pointer kernels
+        d0, d1, d2, d3 = VectorDistance.dot_product_f32_ptr_x4(
+          a32.to_unsafe, b32.to_unsafe, a32.to_unsafe, b32.to_unsafe, a32.to_unsafe, len
+        )
+        d0.to_f64.should be_close(ref_dot, 1e-3)
+        d1.to_f64.should be_close(ref_norm * ref_norm, 1e-3)
+        d2.to_f64.should be_close(ref_dot, 1e-3)
+        d3.to_f64.should be_close(ref_norm * ref_norm, 1e-3)
+
+        l0, l1, l2, l3 = VectorDistance.l2_squared_f32_ptr_x4(
+          a32.to_unsafe, b32.to_unsafe, a32.to_unsafe, b32.to_unsafe, a32.to_unsafe, len
+        )
+        l0.to_f64.should be_close(ref_l2_sq, 1e-3)
+        l1.to_f64.should be_close(0.0, 1e-5)
+        l2.to_f64.should be_close(ref_l2_sq, 1e-3)
+        l3.to_f64.should be_close(0.0, 1e-5)
       end
     end
 

@@ -109,6 +109,42 @@ describe VectorDistance do
       expect_raises(ArgumentError, /dimension mismatch/) { sq.asymmetric_l2_squared([1.0_f32], [0_i8, 0_i8]) }
       expect_raises(ArgumentError, /dimension mismatch/) { sq.asymmetric_dot_product([1.0_f32, 2.0_f32], [0_i8]) }
     end
+
+    it "computes exact dot_f32_i8, dot_i16_i8, and dot_i8_i8 pointer kernels across lengths 1..131" do
+      rng = Random::PCG32.new(31415_u64)
+      [1, 3, 15, 16, 17, 31, 32, 33, 64, 128, 131].each do |len|
+        qf = Array(Float32).new(len) { (rng.next_float * 2.0 - 1.0).to_f32 }
+        q16 = Array(Int16).new(len) { (rng.rand(-2000..2000)).to_i16 }
+        q8 = Array(Int8).new(len) { (rng.rand(-127..127)).to_i8 }
+        c0 = Array(Int8).new(len) { (rng.rand(-128..127)).to_i8 }
+        c1 = Array(Int8).new(len) { (rng.rand(-128..127)).to_i8 }
+        c2 = Array(Int8).new(len) { (rng.rand(-128..127)).to_i8 }
+        c3 = Array(Int8).new(len) { (rng.rand(-128..127)).to_i8 }
+
+        ref_f = (0...len).sum { |i| qf[i].to_f64 * c0[i].to_f64 }
+        VectorDistance::ScalarQuantizer.dot_f32_i8_ptr(qf.to_unsafe, c0.to_unsafe, len).to_f64.should be_close(ref_f, 1e-2)
+
+        ref16_0 = (0...len).sum { |i| q16[i].to_i32 * c0[i].to_i32 }
+        ref16_1 = (0...len).sum { |i| q16[i].to_i32 * c1[i].to_i32 }
+        ref16_2 = (0...len).sum { |i| q16[i].to_i32 * c2[i].to_i32 }
+        ref16_3 = (0...len).sum { |i| q16[i].to_i32 * c3[i].to_i32 }
+        VectorDistance::ScalarQuantizer.dot_i16_i8_ptr(q16.to_unsafe, c0.to_unsafe, len).should eq(ref16_0)
+        r0, r1, r2, r3 = VectorDistance::ScalarQuantizer.dot_i16_i8_ptr_x4(
+          q16.to_unsafe, c0.to_unsafe, c1.to_unsafe, c2.to_unsafe, c3.to_unsafe, len
+        )
+        {r0, r1, r2, r3}.should eq({ref16_0, ref16_1, ref16_2, ref16_3})
+
+        ref8_0 = (0...len).sum { |i| q8[i].to_i32 * c0[i].to_i32 }
+        ref8_1 = (0...len).sum { |i| q8[i].to_i32 * c1[i].to_i32 }
+        ref8_2 = (0...len).sum { |i| q8[i].to_i32 * c2[i].to_i32 }
+        ref8_3 = (0...len).sum { |i| q8[i].to_i32 * c3[i].to_i32 }
+        VectorDistance::ScalarQuantizer.dot_i8_i8_ptr(q8.to_unsafe, c0.to_unsafe, len).should eq(ref8_0)
+        s0, s1, s2, s3 = VectorDistance::ScalarQuantizer.dot_i8_i8_ptr_x4(
+          q8.to_unsafe, c0.to_unsafe, c1.to_unsafe, c2.to_unsafe, c3.to_unsafe, len
+        )
+        {s0, s1, s2, s3}.should eq({ref8_0, ref8_1, ref8_2, ref8_3})
+      end
+    end
   end
 
   describe VectorDistance::ProductQuantizer do
@@ -140,6 +176,15 @@ describe VectorDistance do
       l2_table = pq.build_l2_table(q)
       l2_table.size.should eq(8 * 32)
       pq.adc_distance(l2_table, code).should be_close(VectorDistance.l2_squared(q, decoded), 1e-4)
+
+      codes4 = [pq.encode(vectors[0]), pq.encode(vectors[1]), pq.encode(vectors[2]), pq.encode(vectors[3])]
+      a0, a1, a2, a3 = pq.adc_distance_f32_x4(
+        l2_table.to_unsafe, codes4[0].to_unsafe, codes4[1].to_unsafe, codes4[2].to_unsafe, codes4[3].to_unsafe
+      )
+      a0.to_f64.should be_close(pq.adc_distance(l2_table, codes4[0]), 1e-4)
+      a1.to_f64.should be_close(pq.adc_distance(l2_table, codes4[1]), 1e-4)
+      a2.to_f64.should be_close(pq.adc_distance(l2_table, codes4[2]), 1e-4)
+      a3.to_f64.should be_close(pq.adc_distance(l2_table, codes4[3]), 1e-4)
 
       dot_table = pq.build_dot_table(q)
       pq.adc_distance(dot_table, code).should be_close(VectorDistance.dot_product(q, decoded), 1e-4)

@@ -2,35 +2,99 @@ require "math"
 
 module VectorDistance
   # ------------------------------------------------------------------
-  # Fast 8x-unrolled Float32 SIMD-friendly pointer kernels
+  # Fast SIMD-accelerated Float32 pointer kernels (AArch64 NEON FMA + portable fallback)
   # ------------------------------------------------------------------
 
   @[AlwaysInline]
   def self.dot_product_f32_ptr(pa : Pointer(Float32), pb : Pointer(Float32), n : Int32) : Float32
     i = 0
-    limit = n & ~7
-    s0 = 0.0_f32
-    s1 = 0.0_f32
-    s2 = 0.0_f32
-    s3 = 0.0_f32
-    s4 = 0.0_f32
-    s5 = 0.0_f32
-    s6 = 0.0_f32
-    s7 = 0.0_f32
+    sum = 0.0_f32
+    {% if flag?(:aarch64) %}
+      limit16 = n & ~15
+      if limit16 > 0
+        iters = (limit16 >> 4).to_u64
+        asm(
+          "movi v0.4s, #0\n" \
+          "movi v1.4s, #0\n" \
+          "movi v2.4s, #0\n" \
+          "movi v3.4s, #0\n" \
+          "mov x9, $1\n" \
+          "mov x10, $2\n" \
+          "mov x11, $3\n" \
+          "1:\n" \
+          "ldp q4, q5, [x9], #32\n" \
+          "ldp q6, q7, [x10], #32\n" \
+          "ldp q16, q17, [x9], #32\n" \
+          "ldp q18, q19, [x10], #32\n" \
+          "subs x11, x11, #1\n" \
+          "fmla v0.4s, v4.4s, v6.4s\n" \
+          "fmla v1.4s, v5.4s, v7.4s\n" \
+          "fmla v2.4s, v16.4s, v18.4s\n" \
+          "fmla v3.4s, v17.4s, v19.4s\n" \
+          "b.ne 1b\n" \
+          "fadd v0.4s, v0.4s, v1.4s\n" \
+          "fadd v2.4s, v2.4s, v3.4s\n" \
+          "fadd v0.4s, v0.4s, v2.4s\n" \
+          "faddp v0.4s, v0.4s, v0.4s\n" \
+          "faddp ${0:s}, v0.2s\n"
+                : "=&w"(sum)
+                : "r"(pa), "r"(pb), "r"(iters)
+                : "x9", "x10", "x11",
+                  "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+                  "v16", "v17", "v18", "v19", "cc", "memory"
+        )
+        i = limit16
+      end
+      limit4 = n & ~3
+      if i < limit4
+        iters4 = ((limit4 - i) >> 2).to_u64
+        part = 0.0_f32
+        asm(
+          "movi v0.4s, #0\n" \
+          "mov x9, $1\n" \
+          "mov x10, $2\n" \
+          "mov x11, $3\n" \
+          "1:\n" \
+          "ldr q4, [x9], #16\n" \
+          "ldr q5, [x10], #16\n" \
+          "subs x11, x11, #1\n" \
+          "fmla v0.4s, v4.4s, v5.4s\n" \
+          "b.ne 1b\n" \
+          "faddp v0.4s, v0.4s, v0.4s\n" \
+          "faddp ${0:s}, v0.2s\n"
+                : "=&w"(part)
+                : "r"(pa + i), "r"(pb + i), "r"(iters4)
+                : "x9", "x10", "x11", "v0", "v4", "v5", "cc", "memory"
+        )
+        sum += part
+        i = limit4
+      end
+    {% else %}
+      limit = n & ~7
+      s0 = 0.0_f32
+      s1 = 0.0_f32
+      s2 = 0.0_f32
+      s3 = 0.0_f32
+      s4 = 0.0_f32
+      s5 = 0.0_f32
+      s6 = 0.0_f32
+      s7 = 0.0_f32
 
-    while i < limit
-      s0 += pa[i] * pb[i]
-      s1 += pa[i + 1] * pb[i + 1]
-      s2 += pa[i + 2] * pb[i + 2]
-      s3 += pa[i + 3] * pb[i + 3]
-      s4 += pa[i + 4] * pb[i + 4]
-      s5 += pa[i + 5] * pb[i + 5]
-      s6 += pa[i + 6] * pb[i + 6]
-      s7 += pa[i + 7] * pb[i + 7]
-      i += 8
-    end
+      while i < limit
+        s0 += pa[i] * pb[i]
+        s1 += pa[i + 1] * pb[i + 1]
+        s2 += pa[i + 2] * pb[i + 2]
+        s3 += pa[i + 3] * pb[i + 3]
+        s4 += pa[i + 4] * pb[i + 4]
+        s5 += pa[i + 5] * pb[i + 5]
+        s6 += pa[i + 6] * pb[i + 6]
+        s7 += pa[i + 7] * pb[i + 7]
+        i += 8
+      end
 
-    sum = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))
+      sum = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))
+    {% end %}
+
     while i < n
       sum += pa[i] * pb[i]
       i += 1
@@ -38,40 +102,269 @@ module VectorDistance
     sum
   end
 
+  # Computes squared L2 norm `sum(pa[i]^2)` with single-stream NEON loads.
+  @[AlwaysInline]
+  def self.norm_sq_f32_ptr(pa : Pointer(Float32), n : Int32) : Float32
+    i = 0
+    sum = 0.0_f32
+    {% if flag?(:aarch64) %}
+      limit16 = n & ~15
+      if limit16 > 0
+        iters = (limit16 >> 4).to_u64
+        asm(
+          "movi v0.4s, #0\n" \
+          "movi v1.4s, #0\n" \
+          "movi v2.4s, #0\n" \
+          "movi v3.4s, #0\n" \
+          "mov x9, $1\n" \
+          "mov x11, $2\n" \
+          "1:\n" \
+          "ldp q4, q5, [x9], #32\n" \
+          "ldp q6, q7, [x9], #32\n" \
+          "subs x11, x11, #1\n" \
+          "fmla v0.4s, v4.4s, v4.4s\n" \
+          "fmla v1.4s, v5.4s, v5.4s\n" \
+          "fmla v2.4s, v6.4s, v6.4s\n" \
+          "fmla v3.4s, v7.4s, v7.4s\n" \
+          "b.ne 1b\n" \
+          "fadd v0.4s, v0.4s, v1.4s\n" \
+          "fadd v2.4s, v2.4s, v3.4s\n" \
+          "fadd v0.4s, v0.4s, v2.4s\n" \
+          "faddp v0.4s, v0.4s, v0.4s\n" \
+          "faddp ${0:s}, v0.2s\n"
+                : "=&w"(sum)
+                : "r"(pa), "r"(iters)
+                : "x9", "x11", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "cc", "memory"
+        )
+        i = limit16
+      end
+      limit4 = n & ~3
+      if i < limit4
+        iters4 = ((limit4 - i) >> 2).to_u64
+        part = 0.0_f32
+        asm(
+          "movi v0.4s, #0\n" \
+          "mov x9, $1\n" \
+          "mov x11, $2\n" \
+          "1:\n" \
+          "ldr q4, [x9], #16\n" \
+          "subs x11, x11, #1\n" \
+          "fmla v0.4s, v4.4s, v4.4s\n" \
+          "b.ne 1b\n" \
+          "faddp v0.4s, v0.4s, v0.4s\n" \
+          "faddp ${0:s}, v0.2s\n"
+                : "=&w"(part)
+                : "r"(pa + i), "r"(iters4)
+                : "x9", "x11", "v0", "v4", "cc", "memory"
+        )
+        sum += part
+        i = limit4
+      end
+      while i < n
+        v = pa[i]
+        sum += v * v
+        i += 1
+      end
+      sum
+    {% else %}
+      dot_product_f32_ptr(pa, pa, n)
+    {% end %}
+  end
+
+  # Batched 4-way dot product: computes `{dot(q, b0), dot(q, b1), dot(q, b2), dot(q, b3)}`
+  # while loading `q` only once per 8 floats (4x memory-level parallelism).
+  @[AlwaysInline]
+  def self.dot_product_f32_ptr_x4(
+    q : Pointer(Float32),
+    b0 : Pointer(Float32),
+    b1 : Pointer(Float32),
+    b2 : Pointer(Float32),
+    b3 : Pointer(Float32),
+    n : Int32,
+  ) : {Float32, Float32, Float32, Float32}
+    {% if flag?(:aarch64) %}
+      i = 0
+      r0 = 0.0_f32
+      r1 = 0.0_f32
+      r2 = 0.0_f32
+      r3 = 0.0_f32
+      limit8 = n & ~7
+      if limit8 > 0
+        iters = (limit8 >> 3).to_u64
+        asm(
+          "movi v0.4s, #0\n" \
+          "movi v1.4s, #0\n" \
+          "movi v2.4s, #0\n" \
+          "movi v3.4s, #0\n" \
+          "movi v4.4s, #0\n" \
+          "movi v5.4s, #0\n" \
+          "movi v6.4s, #0\n" \
+          "movi v7.4s, #0\n" \
+          "mov x9, $4\n" \
+          "mov x10, $5\n" \
+          "mov x11, $6\n" \
+          "mov x12, $7\n" \
+          "mov x13, $8\n" \
+          "mov x14, $9\n" \
+          "1:\n" \
+          "ldp q16, q17, [x9], #32\n" \
+          "ldp q18, q19, [x10], #32\n" \
+          "ldp q20, q21, [x11], #32\n" \
+          "ldp q22, q23, [x12], #32\n" \
+          "ldp q24, q25, [x13], #32\n" \
+          "subs x14, x14, #1\n" \
+          "fmla v0.4s, v16.4s, v18.4s\n" \
+          "fmla v1.4s, v17.4s, v19.4s\n" \
+          "fmla v2.4s, v16.4s, v20.4s\n" \
+          "fmla v3.4s, v17.4s, v21.4s\n" \
+          "fmla v4.4s, v16.4s, v22.4s\n" \
+          "fmla v5.4s, v17.4s, v23.4s\n" \
+          "fmla v6.4s, v16.4s, v24.4s\n" \
+          "fmla v7.4s, v17.4s, v25.4s\n" \
+          "b.ne 1b\n" \
+          "fadd v0.4s, v0.4s, v1.4s\n" \
+          "fadd v2.4s, v2.4s, v3.4s\n" \
+          "fadd v4.4s, v4.4s, v5.4s\n" \
+          "fadd v6.4s, v6.4s, v7.4s\n" \
+          "faddp v0.4s, v0.4s, v0.4s\n" \
+          "faddp ${0:s}, v0.2s\n" \
+          "faddp v2.4s, v2.4s, v2.4s\n" \
+          "faddp ${1:s}, v2.2s\n" \
+          "faddp v4.4s, v4.4s, v4.4s\n" \
+          "faddp ${2:s}, v4.2s\n" \
+          "faddp v6.4s, v6.4s, v6.4s\n" \
+          "faddp ${3:s}, v6.2s\n"
+                : "=&w"(r0), "=&w"(r1), "=&w"(r2), "=&w"(r3)
+                : "r"(q), "r"(b0), "r"(b1), "r"(b2), "r"(b3), "r"(iters)
+                : "x9", "x10", "x11", "x12", "x13", "x14",
+                  "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+                  "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25",
+                  "cc", "memory"
+        )
+        i = limit8
+      end
+      while i < n
+        qv = q[i]
+        r0 += qv * b0[i]
+        r1 += qv * b1[i]
+        r2 += qv * b2[i]
+        r3 += qv * b3[i]
+        i += 1
+      end
+      {r0, r1, r2, r3}
+    {% else %}
+      {
+        dot_product_f32_ptr(q, b0, n),
+        dot_product_f32_ptr(q, b1, n),
+        dot_product_f32_ptr(q, b2, n),
+        dot_product_f32_ptr(q, b3, n),
+      }
+    {% end %}
+  end
+
   @[AlwaysInline]
   def self.l2_squared_f32_ptr(pa : Pointer(Float32), pb : Pointer(Float32), n : Int32) : Float32
     i = 0
-    limit = n & ~7
-    s0 = 0.0_f32
-    s1 = 0.0_f32
-    s2 = 0.0_f32
-    s3 = 0.0_f32
-    s4 = 0.0_f32
-    s5 = 0.0_f32
-    s6 = 0.0_f32
-    s7 = 0.0_f32
+    sum = 0.0_f32
+    {% if flag?(:aarch64) %}
+      limit16 = n & ~15
+      if limit16 > 0
+        iters = (limit16 >> 4).to_u64
+        asm(
+          "movi v0.4s, #0\n" \
+          "movi v1.4s, #0\n" \
+          "movi v2.4s, #0\n" \
+          "movi v3.4s, #0\n" \
+          "mov x9, $1\n" \
+          "mov x10, $2\n" \
+          "mov x11, $3\n" \
+          "1:\n" \
+          "ldp q4, q5, [x9], #32\n" \
+          "ldp q6, q7, [x10], #32\n" \
+          "ldp q16, q17, [x9], #32\n" \
+          "ldp q18, q19, [x10], #32\n" \
+          "subs x11, x11, #1\n" \
+          "fsub v4.4s, v4.4s, v6.4s\n" \
+          "fsub v5.4s, v5.4s, v7.4s\n" \
+          "fsub v16.4s, v16.4s, v18.4s\n" \
+          "fsub v17.4s, v17.4s, v19.4s\n" \
+          "fmla v0.4s, v4.4s, v4.4s\n" \
+          "fmla v1.4s, v5.4s, v5.4s\n" \
+          "fmla v2.4s, v16.4s, v16.4s\n" \
+          "fmla v3.4s, v17.4s, v17.4s\n" \
+          "b.ne 1b\n" \
+          "fadd v0.4s, v0.4s, v1.4s\n" \
+          "fadd v2.4s, v2.4s, v3.4s\n" \
+          "fadd v0.4s, v0.4s, v2.4s\n" \
+          "faddp v0.4s, v0.4s, v0.4s\n" \
+          "faddp ${0:s}, v0.2s\n"
+                : "=&w"(sum)
+                : "r"(pa), "r"(pb), "r"(iters)
+                : "x9", "x10", "x11",
+                  "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+                  "v16", "v17", "v18", "v19", "cc", "memory"
+        )
+        i = limit16
+      end
+      limit4 = n & ~3
+      if i < limit4
+        iters4 = ((limit4 - i) >> 2).to_u64
+        part = 0.0_f32
+        asm(
+          "movi v0.4s, #0\n" \
+          "mov x9, $1\n" \
+          "mov x10, $2\n" \
+          "mov x11, $3\n" \
+          "1:\n" \
+          "ldr q4, [x9], #16\n" \
+          "ldr q5, [x10], #16\n" \
+          "subs x11, x11, #1\n" \
+          "fsub v4.4s, v4.4s, v5.4s\n" \
+          "fmla v0.4s, v4.4s, v4.4s\n" \
+          "b.ne 1b\n" \
+          "faddp v0.4s, v0.4s, v0.4s\n" \
+          "faddp ${0:s}, v0.2s\n"
+                : "=&w"(part)
+                : "r"(pa + i), "r"(pb + i), "r"(iters4)
+                : "x9", "x10", "x11", "v0", "v4", "v5", "cc", "memory"
+        )
+        sum += part
+        i = limit4
+      end
+    {% else %}
+      limit = n & ~7
+      s0 = 0.0_f32
+      s1 = 0.0_f32
+      s2 = 0.0_f32
+      s3 = 0.0_f32
+      s4 = 0.0_f32
+      s5 = 0.0_f32
+      s6 = 0.0_f32
+      s7 = 0.0_f32
 
-    while i < limit
-      d0 = pa[i] - pb[i]
-      d1 = pa[i + 1] - pb[i + 1]
-      d2 = pa[i + 2] - pb[i + 2]
-      d3 = pa[i + 3] - pb[i + 3]
-      d4 = pa[i + 4] - pb[i + 4]
-      d5 = pa[i + 5] - pb[i + 5]
-      d6 = pa[i + 6] - pb[i + 6]
-      d7 = pa[i + 7] - pb[i + 7]
-      s0 += d0 * d0
-      s1 += d1 * d1
-      s2 += d2 * d2
-      s3 += d3 * d3
-      s4 += d4 * d4
-      s5 += d5 * d5
-      s6 += d6 * d6
-      s7 += d7 * d7
-      i += 8
-    end
+      while i < limit
+        d0 = pa[i] - pb[i]
+        d1 = pa[i + 1] - pb[i + 1]
+        d2 = pa[i + 2] - pb[i + 2]
+        d3 = pa[i + 3] - pb[i + 3]
+        d4 = pa[i + 4] - pb[i + 4]
+        d5 = pa[i + 5] - pb[i + 5]
+        d6 = pa[i + 6] - pb[i + 6]
+        d7 = pa[i + 7] - pb[i + 7]
+        s0 += d0 * d0
+        s1 += d1 * d1
+        s2 += d2 * d2
+        s3 += d3 * d3
+        s4 += d4 * d4
+        s5 += d5 * d5
+        s6 += d6 * d6
+        s7 += d7 * d7
+        i += 8
+      end
 
-    sum = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))
+      sum = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))
+    {% end %}
+
     while i < n
       d = pa[i] - pb[i]
       sum += d * d
@@ -80,32 +373,204 @@ module VectorDistance
     sum
   end
 
+  # Batched 4-way squared L2 distance: computes `{l2_sq(q, b0), ..., l2_sq(q, b3)}`
+  # while loading `q` only once per 8 floats.
+  @[AlwaysInline]
+  def self.l2_squared_f32_ptr_x4(
+    q : Pointer(Float32),
+    b0 : Pointer(Float32),
+    b1 : Pointer(Float32),
+    b2 : Pointer(Float32),
+    b3 : Pointer(Float32),
+    n : Int32,
+  ) : {Float32, Float32, Float32, Float32}
+    {% if flag?(:aarch64) %}
+      i = 0
+      r0 = 0.0_f32
+      r1 = 0.0_f32
+      r2 = 0.0_f32
+      r3 = 0.0_f32
+      limit8 = n & ~7
+      if limit8 > 0
+        iters = (limit8 >> 3).to_u64
+        asm(
+          "movi v0.4s, #0\n" \
+          "movi v1.4s, #0\n" \
+          "movi v2.4s, #0\n" \
+          "movi v3.4s, #0\n" \
+          "movi v4.4s, #0\n" \
+          "movi v5.4s, #0\n" \
+          "movi v6.4s, #0\n" \
+          "movi v7.4s, #0\n" \
+          "mov x9, $4\n" \
+          "mov x10, $5\n" \
+          "mov x11, $6\n" \
+          "mov x12, $7\n" \
+          "mov x13, $8\n" \
+          "mov x14, $9\n" \
+          "1:\n" \
+          "ldp q16, q17, [x9], #32\n" \
+          "ldp q18, q19, [x10], #32\n" \
+          "ldp q20, q21, [x11], #32\n" \
+          "ldp q22, q23, [x12], #32\n" \
+          "ldp q24, q25, [x13], #32\n" \
+          "subs x14, x14, #1\n" \
+          "fsub v18.4s, v16.4s, v18.4s\n" \
+          "fsub v19.4s, v17.4s, v19.4s\n" \
+          "fsub v20.4s, v16.4s, v20.4s\n" \
+          "fsub v21.4s, v17.4s, v21.4s\n" \
+          "fsub v22.4s, v16.4s, v22.4s\n" \
+          "fsub v23.4s, v17.4s, v23.4s\n" \
+          "fsub v24.4s, v16.4s, v24.4s\n" \
+          "fsub v25.4s, v17.4s, v25.4s\n" \
+          "fmla v0.4s, v18.4s, v18.4s\n" \
+          "fmla v1.4s, v19.4s, v19.4s\n" \
+          "fmla v2.4s, v20.4s, v20.4s\n" \
+          "fmla v3.4s, v21.4s, v21.4s\n" \
+          "fmla v4.4s, v22.4s, v22.4s\n" \
+          "fmla v5.4s, v23.4s, v23.4s\n" \
+          "fmla v6.4s, v24.4s, v24.4s\n" \
+          "fmla v7.4s, v25.4s, v25.4s\n" \
+          "b.ne 1b\n" \
+          "fadd v0.4s, v0.4s, v1.4s\n" \
+          "fadd v2.4s, v2.4s, v3.4s\n" \
+          "fadd v4.4s, v4.4s, v5.4s\n" \
+          "fadd v6.4s, v6.4s, v7.4s\n" \
+          "faddp v0.4s, v0.4s, v0.4s\n" \
+          "faddp ${0:s}, v0.2s\n" \
+          "faddp v2.4s, v2.4s, v2.4s\n" \
+          "faddp ${1:s}, v2.2s\n" \
+          "faddp v4.4s, v4.4s, v4.4s\n" \
+          "faddp ${2:s}, v4.2s\n" \
+          "faddp v6.4s, v6.4s, v6.4s\n" \
+          "faddp ${3:s}, v6.2s\n"
+                : "=&w"(r0), "=&w"(r1), "=&w"(r2), "=&w"(r3)
+                : "r"(q), "r"(b0), "r"(b1), "r"(b2), "r"(b3), "r"(iters)
+                : "x9", "x10", "x11", "x12", "x13", "x14",
+                  "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+                  "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25",
+                  "cc", "memory"
+        )
+        i = limit8
+      end
+      while i < n
+        qv = q[i]
+        d0 = qv - b0[i]
+        d1 = qv - b1[i]
+        d2 = qv - b2[i]
+        d3 = qv - b3[i]
+        r0 += d0 * d0
+        r1 += d1 * d1
+        r2 += d2 * d2
+        r3 += d3 * d3
+        i += 1
+      end
+      {r0, r1, r2, r3}
+    {% else %}
+      {
+        l2_squared_f32_ptr(q, b0, n),
+        l2_squared_f32_ptr(q, b1, n),
+        l2_squared_f32_ptr(q, b2, n),
+        l2_squared_f32_ptr(q, b3, n),
+      }
+    {% end %}
+  end
+
   @[AlwaysInline]
   def self.l1_distance_f32_ptr(pa : Pointer(Float32), pb : Pointer(Float32), n : Int32) : Float32
     i = 0
-    limit = n & ~7
-    s0 = 0.0_f32
-    s1 = 0.0_f32
-    s2 = 0.0_f32
-    s3 = 0.0_f32
-    s4 = 0.0_f32
-    s5 = 0.0_f32
-    s6 = 0.0_f32
-    s7 = 0.0_f32
+    sum = 0.0_f32
+    {% if flag?(:aarch64) %}
+      limit16 = n & ~15
+      if limit16 > 0
+        iters = (limit16 >> 4).to_u64
+        asm(
+          "movi v0.4s, #0\n" \
+          "movi v1.4s, #0\n" \
+          "movi v2.4s, #0\n" \
+          "movi v3.4s, #0\n" \
+          "mov x9, $1\n" \
+          "mov x10, $2\n" \
+          "mov x11, $3\n" \
+          "1:\n" \
+          "ldp q4, q5, [x9], #32\n" \
+          "ldp q6, q7, [x10], #32\n" \
+          "ldp q16, q17, [x9], #32\n" \
+          "ldp q18, q19, [x10], #32\n" \
+          "subs x11, x11, #1\n" \
+          "fabd v4.4s, v4.4s, v6.4s\n" \
+          "fabd v5.4s, v5.4s, v7.4s\n" \
+          "fabd v16.4s, v16.4s, v18.4s\n" \
+          "fabd v17.4s, v17.4s, v19.4s\n" \
+          "fadd v0.4s, v0.4s, v4.4s\n" \
+          "fadd v1.4s, v1.4s, v5.4s\n" \
+          "fadd v2.4s, v2.4s, v16.4s\n" \
+          "fadd v3.4s, v3.4s, v17.4s\n" \
+          "b.ne 1b\n" \
+          "fadd v0.4s, v0.4s, v1.4s\n" \
+          "fadd v2.4s, v2.4s, v3.4s\n" \
+          "fadd v0.4s, v0.4s, v2.4s\n" \
+          "faddp v0.4s, v0.4s, v0.4s\n" \
+          "faddp ${0:s}, v0.2s\n"
+                : "=&w"(sum)
+                : "r"(pa), "r"(pb), "r"(iters)
+                : "x9", "x10", "x11",
+                  "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+                  "v16", "v17", "v18", "v19", "cc", "memory"
+        )
+        i = limit16
+      end
+      limit4 = n & ~3
+      if i < limit4
+        iters4 = ((limit4 - i) >> 2).to_u64
+        part = 0.0_f32
+        asm(
+          "movi v0.4s, #0\n" \
+          "mov x9, $1\n" \
+          "mov x10, $2\n" \
+          "mov x11, $3\n" \
+          "1:\n" \
+          "ldr q4, [x9], #16\n" \
+          "ldr q5, [x10], #16\n" \
+          "subs x11, x11, #1\n" \
+          "fabd v4.4s, v4.4s, v5.4s\n" \
+          "fadd v0.4s, v0.4s, v4.4s\n" \
+          "b.ne 1b\n" \
+          "faddp v0.4s, v0.4s, v0.4s\n" \
+          "faddp ${0:s}, v0.2s\n"
+                : "=&w"(part)
+                : "r"(pa + i), "r"(pb + i), "r"(iters4)
+                : "x9", "x10", "x11", "v0", "v4", "v5", "cc", "memory"
+        )
+        sum += part
+        i = limit4
+      end
+    {% else %}
+      limit = n & ~7
+      s0 = 0.0_f32
+      s1 = 0.0_f32
+      s2 = 0.0_f32
+      s3 = 0.0_f32
+      s4 = 0.0_f32
+      s5 = 0.0_f32
+      s6 = 0.0_f32
+      s7 = 0.0_f32
 
-    while i < limit
-      s0 += (pa[i] - pb[i]).abs
-      s1 += (pa[i + 1] - pb[i + 1]).abs
-      s2 += (pa[i + 2] - pb[i + 2]).abs
-      s3 += (pa[i + 3] - pb[i + 3]).abs
-      s4 += (pa[i + 4] - pb[i + 4]).abs
-      s5 += (pa[i + 5] - pb[i + 5]).abs
-      s6 += (pa[i + 6] - pb[i + 6]).abs
-      s7 += (pa[i + 7] - pb[i + 7]).abs
-      i += 8
-    end
+      while i < limit
+        s0 += (pa[i] - pb[i]).abs
+        s1 += (pa[i + 1] - pb[i + 1]).abs
+        s2 += (pa[i + 2] - pb[i + 2]).abs
+        s3 += (pa[i + 3] - pb[i + 3]).abs
+        s4 += (pa[i + 4] - pb[i + 4]).abs
+        s5 += (pa[i + 5] - pb[i + 5]).abs
+        s6 += (pa[i + 6] - pb[i + 6]).abs
+        s7 += (pa[i + 7] - pb[i + 7]).abs
+        i += 8
+      end
 
-    sum = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))
+      sum = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))
+    {% end %}
+
     while i < n
       sum += (pa[i] - pb[i]).abs
       i += 1
@@ -116,29 +581,71 @@ module VectorDistance
   @[AlwaysInline]
   def self.hamming_distance_f32_ptr(pa : Pointer(Float32), pb : Pointer(Float32), n : Int32) : Float32
     i = 0
-    limit = n & ~7
-    c0 = 0
-    c1 = 0
-    c2 = 0
-    c3 = 0
-    c4 = 0
-    c5 = 0
-    c6 = 0
-    c7 = 0
+    cnt = 0
+    {% if flag?(:aarch64) %}
+      limit16 = n & ~15
+      if limit16 > 0
+        iters = (limit16 >> 4).to_u64
+        eq_cnt = 0
+        asm(
+          "movi v0.4s, #0\n" \
+          "movi v1.4s, #0\n" \
+          "mov x9, $1\n" \
+          "mov x10, $2\n" \
+          "mov x11, $3\n" \
+          "1:\n" \
+          "ldp q4, q5, [x9], #32\n" \
+          "ldp q6, q7, [x10], #32\n" \
+          "ldp q16, q17, [x9], #32\n" \
+          "ldp q18, q19, [x10], #32\n" \
+          "subs x11, x11, #1\n" \
+          "fcmeq v4.4s, v4.4s, v6.4s\n" \
+          "fcmeq v5.4s, v5.4s, v7.4s\n" \
+          "fcmeq v16.4s, v16.4s, v18.4s\n" \
+          "fcmeq v17.4s, v17.4s, v19.4s\n" \
+          "sub v0.4s, v0.4s, v4.4s\n" \
+          "sub v1.4s, v1.4s, v5.4s\n" \
+          "sub v0.4s, v0.4s, v16.4s\n" \
+          "sub v1.4s, v1.4s, v17.4s\n" \
+          "b.ne 1b\n" \
+          "add v0.4s, v0.4s, v1.4s\n" \
+          "addv s0, v0.4s\n" \
+          "fmov ${0:w}, s0\n"
+                : "=&r"(eq_cnt)
+                : "r"(pa), "r"(pb), "r"(iters)
+                : "x9", "x10", "x11",
+                  "v0", "v1", "v4", "v5", "v6", "v7",
+                  "v16", "v17", "v18", "v19", "cc", "memory"
+        )
+        cnt = limit16 - eq_cnt
+        i = limit16
+      end
+    {% else %}
+      limit = n & ~7
+      c0 = 0
+      c1 = 0
+      c2 = 0
+      c3 = 0
+      c4 = 0
+      c5 = 0
+      c6 = 0
+      c7 = 0
 
-    while i < limit
-      c0 += 1 if pa[i] != pb[i]
-      c1 += 1 if pa[i + 1] != pb[i + 1]
-      c2 += 1 if pa[i + 2] != pb[i + 2]
-      c3 += 1 if pa[i + 3] != pb[i + 3]
-      c4 += 1 if pa[i + 4] != pb[i + 4]
-      c5 += 1 if pa[i + 5] != pb[i + 5]
-      c6 += 1 if pa[i + 6] != pb[i + 6]
-      c7 += 1 if pa[i + 7] != pb[i + 7]
-      i += 8
-    end
+      while i < limit
+        c0 += 1 if pa[i] != pb[i]
+        c1 += 1 if pa[i + 1] != pb[i + 1]
+        c2 += 1 if pa[i + 2] != pb[i + 2]
+        c3 += 1 if pa[i + 3] != pb[i + 3]
+        c4 += 1 if pa[i + 4] != pb[i + 4]
+        c5 += 1 if pa[i + 5] != pb[i + 5]
+        c6 += 1 if pa[i + 6] != pb[i + 6]
+        c7 += 1 if pa[i + 7] != pb[i + 7]
+        i += 8
+      end
 
-    cnt = ((c0 + c1) + (c2 + c3)) + ((c4 + c5) + (c6 + c7))
+      cnt = ((c0 + c1) + (c2 + c3)) + ((c4 + c5) + (c6 + c7))
+    {% end %}
+
     while i < n
       cnt += 1 if pa[i] != pb[i]
       i += 1
@@ -150,27 +657,70 @@ module VectorDistance
   def self.chebyshev_distance_f32_ptr(pa : Pointer(Float32), pb : Pointer(Float32), n : Int32) : Float32
     return 0.0_f32 if n == 0
     i = 0
-    limit = n & ~3
-    m0 = 0.0_f32
-    m1 = 0.0_f32
-    m2 = 0.0_f32
-    m3 = 0.0_f32
+    best = 0.0_f32
+    {% if flag?(:aarch64) %}
+      limit16 = n & ~15
+      if limit16 > 0
+        iters = (limit16 >> 4).to_u64
+        asm(
+          "movi v0.4s, #0\n" \
+          "movi v1.4s, #0\n" \
+          "movi v2.4s, #0\n" \
+          "movi v3.4s, #0\n" \
+          "mov x9, $1\n" \
+          "mov x10, $2\n" \
+          "mov x11, $3\n" \
+          "1:\n" \
+          "ldp q4, q5, [x9], #32\n" \
+          "ldp q6, q7, [x10], #32\n" \
+          "ldp q16, q17, [x9], #32\n" \
+          "ldp q18, q19, [x10], #32\n" \
+          "subs x11, x11, #1\n" \
+          "fabd v4.4s, v4.4s, v6.4s\n" \
+          "fabd v5.4s, v5.4s, v7.4s\n" \
+          "fabd v16.4s, v16.4s, v18.4s\n" \
+          "fabd v17.4s, v17.4s, v19.4s\n" \
+          "fmaxnm v0.4s, v0.4s, v4.4s\n" \
+          "fmaxnm v1.4s, v1.4s, v5.4s\n" \
+          "fmaxnm v2.4s, v2.4s, v16.4s\n" \
+          "fmaxnm v3.4s, v3.4s, v17.4s\n" \
+          "b.ne 1b\n" \
+          "fmaxnm v0.4s, v0.4s, v1.4s\n" \
+          "fmaxnm v2.4s, v2.4s, v3.4s\n" \
+          "fmaxnm v0.4s, v0.4s, v2.4s\n" \
+          "fmaxnmv ${0:s}, v0.4s\n"
+                : "=&w"(best)
+                : "r"(pa), "r"(pb), "r"(iters)
+                : "x9", "x10", "x11",
+                  "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+                  "v16", "v17", "v18", "v19", "cc", "memory"
+        )
+        i = limit16
+      end
+    {% else %}
+      limit = n & ~3
+      m0 = 0.0_f32
+      m1 = 0.0_f32
+      m2 = 0.0_f32
+      m3 = 0.0_f32
 
-    while i < limit
-      d0 = (pa[i] - pb[i]).abs
-      d1 = (pa[i + 1] - pb[i + 1]).abs
-      d2 = (pa[i + 2] - pb[i + 2]).abs
-      d3 = (pa[i + 3] - pb[i + 3]).abs
-      m0 = d0 if d0 > m0
-      m1 = d1 if d1 > m1
-      m2 = d2 if d2 > m2
-      m3 = d3 if d3 > m3
-      i += 4
-    end
+      while i < limit
+        d0 = (pa[i] - pb[i]).abs
+        d1 = (pa[i + 1] - pb[i + 1]).abs
+        d2 = (pa[i + 2] - pb[i + 2]).abs
+        d3 = (pa[i + 3] - pb[i + 3]).abs
+        m0 = d0 if d0 > m0
+        m1 = d1 if d1 > m1
+        m2 = d2 if d2 > m2
+        m3 = d3 if d3 > m3
+        i += 4
+      end
 
-    m01 = m0 > m1 ? m0 : m1
-    m23 = m2 > m3 ? m2 : m3
-    best = m01 > m23 ? m01 : m23
+      m01 = m0 > m1 ? m0 : m1
+      m23 = m2 > m3 ? m2 : m3
+      best = m01 > m23 ? m01 : m23
+    {% end %}
+
     while i < n
       d = (pa[i] - pb[i]).abs
       best = d if d > best
@@ -181,11 +731,11 @@ module VectorDistance
 
   @[AlwaysInline]
   def self.norm_f32_ptr(pa : Pointer(Float32), n : Int32) : Float64
-    Math.sqrt(dot_product_f32_ptr(pa, pa, n).to_f64)
+    Math.sqrt(norm_sq_f32_ptr(pa, n).to_f64)
   end
 
   # ------------------------------------------------------------------
-  # Fast 4x-unrolled SIMD-friendly float similarity kernels
+  # Fast SIMD-accelerated Float64-accumulating similarity kernels
   # ------------------------------------------------------------------
 
   # Computes the inner (dot) product of two equal-length `Float32` slices.
@@ -196,21 +746,68 @@ module VectorDistance
     pa = a.to_unsafe
     pb = b.to_unsafe
     i = 0
-    limit = n & ~3
-    s0 = 0.0
-    s1 = 0.0
-    s2 = 0.0
-    s3 = 0.0
+    sum = 0.0
 
-    while i < limit
-      s0 += pa[i].to_f64 * pb[i].to_f64
-      s1 += pa[i + 1].to_f64 * pb[i + 1].to_f64
-      s2 += pa[i + 2].to_f64 * pb[i + 2].to_f64
-      s3 += pa[i + 3].to_f64 * pb[i + 3].to_f64
-      i += 4
-    end
+    {% if flag?(:aarch64) %}
+      limit = n & ~7
+      if limit > 0
+        iters = (limit >> 3).to_u64
+        asm(
+          "movi v0.2d, #0\n" \
+          "movi v1.2d, #0\n" \
+          "movi v2.2d, #0\n" \
+          "movi v3.2d, #0\n" \
+          "mov x9, $1\n" \
+          "mov x10, $2\n" \
+          "mov x11, $3\n" \
+          "1:\n" \
+          "ldp q4, q5, [x9], #32\n" \
+          "ldp q6, q7, [x10], #32\n" \
+          "subs x11, x11, #1\n" \
+          "fcvtl v16.2d, v4.2s\n" \
+          "fcvtl2 v17.2d, v4.4s\n" \
+          "fcvtl v18.2d, v5.2s\n" \
+          "fcvtl2 v19.2d, v5.4s\n" \
+          "fcvtl v20.2d, v6.2s\n" \
+          "fcvtl2 v21.2d, v6.4s\n" \
+          "fcvtl v22.2d, v7.2s\n" \
+          "fcvtl2 v23.2d, v7.4s\n" \
+          "fmla v0.2d, v16.2d, v20.2d\n" \
+          "fmla v1.2d, v17.2d, v21.2d\n" \
+          "fmla v2.2d, v18.2d, v22.2d\n" \
+          "fmla v3.2d, v19.2d, v23.2d\n" \
+          "b.ne 1b\n" \
+          "fadd v0.2d, v0.2d, v1.2d\n" \
+          "fadd v2.2d, v2.2d, v3.2d\n" \
+          "fadd v0.2d, v0.2d, v2.2d\n" \
+          "faddp ${0:d}, v0.2d\n"
+                : "=&w"(sum)
+                : "r"(pa), "r"(pb), "r"(iters)
+                : "x9", "x10", "x11",
+                  "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+                  "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+                  "cc", "memory"
+        )
+        i = limit
+      end
+    {% else %}
+      limit = n & ~3
+      s0 = 0.0
+      s1 = 0.0
+      s2 = 0.0
+      s3 = 0.0
 
-    sum = (s0 + s1) + (s2 + s3)
+      while i < limit
+        s0 += pa[i].to_f64 * pb[i].to_f64
+        s1 += pa[i + 1].to_f64 * pb[i + 1].to_f64
+        s2 += pa[i + 2].to_f64 * pb[i + 2].to_f64
+        s3 += pa[i + 3].to_f64 * pb[i + 3].to_f64
+        i += 4
+      end
+
+      sum = (s0 + s1) + (s2 + s3)
+    {% end %}
+
     while i < n
       sum += pa[i].to_f64 * pb[i].to_f64
       i += 1
@@ -226,21 +823,61 @@ module VectorDistance
     pa = a.to_unsafe
     pb = b.to_unsafe
     i = 0
-    limit = n & ~3
-    s0 = 0.0
-    s1 = 0.0
-    s2 = 0.0
-    s3 = 0.0
+    sum = 0.0
 
-    while i < limit
-      s0 += pa[i] * pb[i]
-      s1 += pa[i + 1] * pb[i + 1]
-      s2 += pa[i + 2] * pb[i + 2]
-      s3 += pa[i + 3] * pb[i + 3]
-      i += 4
-    end
+    {% if flag?(:aarch64) %}
+      limit = n & ~7
+      if limit > 0
+        iters = (limit >> 3).to_u64
+        asm(
+          "movi v0.2d, #0\n" \
+          "movi v1.2d, #0\n" \
+          "movi v2.2d, #0\n" \
+          "movi v3.2d, #0\n" \
+          "mov x9, $1\n" \
+          "mov x10, $2\n" \
+          "mov x11, $3\n" \
+          "1:\n" \
+          "ldp q4, q5, [x9], #32\n" \
+          "ldp q6, q7, [x10], #32\n" \
+          "ldp q16, q17, [x9], #32\n" \
+          "ldp q18, q19, [x10], #32\n" \
+          "subs x11, x11, #1\n" \
+          "fmla v0.2d, v4.2d, v6.2d\n" \
+          "fmla v1.2d, v5.2d, v7.2d\n" \
+          "fmla v2.2d, v16.2d, v18.2d\n" \
+          "fmla v3.2d, v17.2d, v19.2d\n" \
+          "b.ne 1b\n" \
+          "fadd v0.2d, v0.2d, v1.2d\n" \
+          "fadd v2.2d, v2.2d, v3.2d\n" \
+          "fadd v0.2d, v0.2d, v2.2d\n" \
+          "faddp ${0:d}, v0.2d\n"
+                : "=&w"(sum)
+                : "r"(pa), "r"(pb), "r"(iters)
+                : "x9", "x10", "x11",
+                  "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+                  "v16", "v17", "v18", "v19", "cc", "memory"
+        )
+        i = limit
+      end
+    {% else %}
+      limit = n & ~3
+      s0 = 0.0
+      s1 = 0.0
+      s2 = 0.0
+      s3 = 0.0
 
-    sum = (s0 + s1) + (s2 + s3)
+      while i < limit
+        s0 += pa[i] * pb[i]
+        s1 += pa[i + 1] * pb[i + 1]
+        s2 += pa[i + 2] * pb[i + 2]
+        s3 += pa[i + 3] * pb[i + 3]
+        i += 4
+      end
+
+      sum = (s0 + s1) + (s2 + s3)
+    {% end %}
+
     while i < n
       sum += pa[i] * pb[i]
       i += 1
@@ -313,25 +950,76 @@ module VectorDistance
     pa = a.to_unsafe
     pb = b.to_unsafe
     i = 0
-    limit = n & ~3
-    s0 = 0.0
-    s1 = 0.0
-    s2 = 0.0
-    s3 = 0.0
+    sum = 0.0
 
-    while i < limit
-      d0 = pa[i].to_f64 - pb[i].to_f64
-      d1 = pa[i + 1].to_f64 - pb[i + 1].to_f64
-      d2 = pa[i + 2].to_f64 - pb[i + 2].to_f64
-      d3 = pa[i + 3].to_f64 - pb[i + 3].to_f64
-      s0 += d0 * d0
-      s1 += d1 * d1
-      s2 += d2 * d2
-      s3 += d3 * d3
-      i += 4
-    end
+    {% if flag?(:aarch64) %}
+      limit = n & ~7
+      if limit > 0
+        iters = (limit >> 3).to_u64
+        asm(
+          "movi v0.2d, #0\n" \
+          "movi v1.2d, #0\n" \
+          "movi v2.2d, #0\n" \
+          "movi v3.2d, #0\n" \
+          "mov x9, $1\n" \
+          "mov x10, $2\n" \
+          "mov x11, $3\n" \
+          "1:\n" \
+          "ldp q4, q5, [x9], #32\n" \
+          "ldp q6, q7, [x10], #32\n" \
+          "subs x11, x11, #1\n" \
+          "fcvtl v16.2d, v4.2s\n" \
+          "fcvtl2 v17.2d, v4.4s\n" \
+          "fcvtl v18.2d, v5.2s\n" \
+          "fcvtl2 v19.2d, v5.4s\n" \
+          "fcvtl v20.2d, v6.2s\n" \
+          "fcvtl2 v21.2d, v6.4s\n" \
+          "fcvtl v22.2d, v7.2s\n" \
+          "fcvtl2 v23.2d, v7.4s\n" \
+          "fsub v16.2d, v16.2d, v20.2d\n" \
+          "fsub v17.2d, v17.2d, v21.2d\n" \
+          "fsub v18.2d, v18.2d, v22.2d\n" \
+          "fsub v19.2d, v19.2d, v23.2d\n" \
+          "fmla v0.2d, v16.2d, v16.2d\n" \
+          "fmla v1.2d, v17.2d, v17.2d\n" \
+          "fmla v2.2d, v18.2d, v18.2d\n" \
+          "fmla v3.2d, v19.2d, v19.2d\n" \
+          "b.ne 1b\n" \
+          "fadd v0.2d, v0.2d, v1.2d\n" \
+          "fadd v2.2d, v2.2d, v3.2d\n" \
+          "fadd v0.2d, v0.2d, v2.2d\n" \
+          "faddp ${0:d}, v0.2d\n"
+                : "=&w"(sum)
+                : "r"(pa), "r"(pb), "r"(iters)
+                : "x9", "x10", "x11",
+                  "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+                  "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+                  "cc", "memory"
+        )
+        i = limit
+      end
+    {% else %}
+      limit = n & ~3
+      s0 = 0.0
+      s1 = 0.0
+      s2 = 0.0
+      s3 = 0.0
 
-    sum = (s0 + s1) + (s2 + s3)
+      while i < limit
+        d0 = pa[i].to_f64 - pb[i].to_f64
+        d1 = pa[i + 1].to_f64 - pb[i + 1].to_f64
+        d2 = pa[i + 2].to_f64 - pb[i + 2].to_f64
+        d3 = pa[i + 3].to_f64 - pb[i + 3].to_f64
+        s0 += d0 * d0
+        s1 += d1 * d1
+        s2 += d2 * d2
+        s3 += d3 * d3
+        i += 4
+      end
+
+      sum = (s0 + s1) + (s2 + s3)
+    {% end %}
+
     while i < n
       d = pa[i].to_f64 - pb[i].to_f64
       sum += d * d
@@ -348,25 +1036,69 @@ module VectorDistance
     pa = a.to_unsafe
     pb = b.to_unsafe
     i = 0
-    limit = n & ~3
-    s0 = 0.0
-    s1 = 0.0
-    s2 = 0.0
-    s3 = 0.0
+    sum = 0.0
 
-    while i < limit
-      d0 = pa[i] - pb[i]
-      d1 = pa[i + 1] - pb[i + 1]
-      d2 = pa[i + 2] - pb[i + 2]
-      d3 = pa[i + 3] - pb[i + 3]
-      s0 += d0 * d0
-      s1 += d1 * d1
-      s2 += d2 * d2
-      s3 += d3 * d3
-      i += 4
-    end
+    {% if flag?(:aarch64) %}
+      limit = n & ~7
+      if limit > 0
+        iters = (limit >> 3).to_u64
+        asm(
+          "movi v0.2d, #0\n" \
+          "movi v1.2d, #0\n" \
+          "movi v2.2d, #0\n" \
+          "movi v3.2d, #0\n" \
+          "mov x9, $1\n" \
+          "mov x10, $2\n" \
+          "mov x11, $3\n" \
+          "1:\n" \
+          "ldp q4, q5, [x9], #32\n" \
+          "ldp q6, q7, [x10], #32\n" \
+          "ldp q16, q17, [x9], #32\n" \
+          "ldp q18, q19, [x10], #32\n" \
+          "subs x11, x11, #1\n" \
+          "fsub v4.2d, v4.2d, v6.2d\n" \
+          "fsub v5.2d, v5.2d, v7.2d\n" \
+          "fsub v16.2d, v16.2d, v18.2d\n" \
+          "fsub v17.2d, v17.2d, v19.2d\n" \
+          "fmla v0.2d, v4.2d, v4.2d\n" \
+          "fmla v1.2d, v5.2d, v5.2d\n" \
+          "fmla v2.2d, v16.2d, v16.2d\n" \
+          "fmla v3.2d, v17.2d, v17.2d\n" \
+          "b.ne 1b\n" \
+          "fadd v0.2d, v0.2d, v1.2d\n" \
+          "fadd v2.2d, v2.2d, v3.2d\n" \
+          "fadd v0.2d, v0.2d, v2.2d\n" \
+          "faddp ${0:d}, v0.2d\n"
+                : "=&w"(sum)
+                : "r"(pa), "r"(pb), "r"(iters)
+                : "x9", "x10", "x11",
+                  "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+                  "v16", "v17", "v18", "v19", "cc", "memory"
+        )
+        i = limit
+      end
+    {% else %}
+      limit = n & ~3
+      s0 = 0.0
+      s1 = 0.0
+      s2 = 0.0
+      s3 = 0.0
 
-    sum = (s0 + s1) + (s2 + s3)
+      while i < limit
+        d0 = pa[i] - pb[i]
+        d1 = pa[i + 1] - pb[i + 1]
+        d2 = pa[i + 2] - pb[i + 2]
+        d3 = pa[i + 3] - pb[i + 3]
+        s0 += d0 * d0
+        s1 += d1 * d1
+        s2 += d2 * d2
+        s3 += d3 * d3
+        i += 4
+      end
+
+      sum = (s0 + s1) + (s2 + s3)
+    {% end %}
+
     while i < n
       d = pa[i] - pb[i]
       sum += d * d
@@ -455,21 +1187,72 @@ module VectorDistance
     pa = a.to_unsafe
     pb = b.to_unsafe
     i = 0
-    limit = n & ~3
-    s0 = 0.0
-    s1 = 0.0
-    s2 = 0.0
-    s3 = 0.0
+    sum = 0.0
 
-    while i < limit
-      s0 += (pa[i].to_f64 - pb[i].to_f64).abs
-      s1 += (pa[i + 1].to_f64 - pb[i + 1].to_f64).abs
-      s2 += (pa[i + 2].to_f64 - pb[i + 2].to_f64).abs
-      s3 += (pa[i + 3].to_f64 - pb[i + 3].to_f64).abs
-      i += 4
-    end
+    {% if flag?(:aarch64) %}
+      limit = n & ~7
+      if limit > 0
+        iters = (limit >> 3).to_u64
+        asm(
+          "movi v0.2d, #0\n" \
+          "movi v1.2d, #0\n" \
+          "movi v2.2d, #0\n" \
+          "movi v3.2d, #0\n" \
+          "mov x9, $1\n" \
+          "mov x10, $2\n" \
+          "mov x11, $3\n" \
+          "1:\n" \
+          "ldp q4, q5, [x9], #32\n" \
+          "ldp q6, q7, [x10], #32\n" \
+          "subs x11, x11, #1\n" \
+          "fcvtl v16.2d, v4.2s\n" \
+          "fcvtl2 v17.2d, v4.4s\n" \
+          "fcvtl v18.2d, v5.2s\n" \
+          "fcvtl2 v19.2d, v5.4s\n" \
+          "fcvtl v20.2d, v6.2s\n" \
+          "fcvtl2 v21.2d, v6.4s\n" \
+          "fcvtl v22.2d, v7.2s\n" \
+          "fcvtl2 v23.2d, v7.4s\n" \
+          "fabd v16.2d, v16.2d, v20.2d\n" \
+          "fabd v17.2d, v17.2d, v21.2d\n" \
+          "fabd v18.2d, v18.2d, v22.2d\n" \
+          "fabd v19.2d, v19.2d, v23.2d\n" \
+          "fadd v0.2d, v0.2d, v16.2d\n" \
+          "fadd v1.2d, v1.2d, v17.2d\n" \
+          "fadd v2.2d, v2.2d, v18.2d\n" \
+          "fadd v3.2d, v3.2d, v19.2d\n" \
+          "b.ne 1b\n" \
+          "fadd v0.2d, v0.2d, v1.2d\n" \
+          "fadd v2.2d, v2.2d, v3.2d\n" \
+          "fadd v0.2d, v0.2d, v2.2d\n" \
+          "faddp ${0:d}, v0.2d\n"
+                : "=&w"(sum)
+                : "r"(pa), "r"(pb), "r"(iters)
+                : "x9", "x10", "x11",
+                  "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+                  "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+                  "cc", "memory"
+        )
+        i = limit
+      end
+    {% else %}
+      limit = n & ~3
+      s0 = 0.0
+      s1 = 0.0
+      s2 = 0.0
+      s3 = 0.0
 
-    sum = (s0 + s1) + (s2 + s3)
+      while i < limit
+        s0 += (pa[i].to_f64 - pb[i].to_f64).abs
+        s1 += (pa[i + 1].to_f64 - pb[i + 1].to_f64).abs
+        s2 += (pa[i + 2].to_f64 - pb[i + 2].to_f64).abs
+        s3 += (pa[i + 3].to_f64 - pb[i + 3].to_f64).abs
+        i += 4
+      end
+
+      sum = (s0 + s1) + (s2 + s3)
+    {% end %}
+
     while i < n
       sum += (pa[i].to_f64 - pb[i].to_f64).abs
       i += 1
@@ -485,21 +1268,65 @@ module VectorDistance
     pa = a.to_unsafe
     pb = b.to_unsafe
     i = 0
-    limit = n & ~3
-    s0 = 0.0
-    s1 = 0.0
-    s2 = 0.0
-    s3 = 0.0
+    sum = 0.0
 
-    while i < limit
-      s0 += (pa[i] - pb[i]).abs
-      s1 += (pa[i + 1] - pb[i + 1]).abs
-      s2 += (pa[i + 2] - pb[i + 2]).abs
-      s3 += (pa[i + 3] - pb[i + 3]).abs
-      i += 4
-    end
+    {% if flag?(:aarch64) %}
+      limit = n & ~7
+      if limit > 0
+        iters = (limit >> 3).to_u64
+        asm(
+          "movi v0.2d, #0\n" \
+          "movi v1.2d, #0\n" \
+          "movi v2.2d, #0\n" \
+          "movi v3.2d, #0\n" \
+          "mov x9, $1\n" \
+          "mov x10, $2\n" \
+          "mov x11, $3\n" \
+          "1:\n" \
+          "ldp q4, q5, [x9], #32\n" \
+          "ldp q6, q7, [x10], #32\n" \
+          "ldp q16, q17, [x9], #32\n" \
+          "ldp q18, q19, [x10], #32\n" \
+          "subs x11, x11, #1\n" \
+          "fabd v4.2d, v4.2d, v6.2d\n" \
+          "fabd v5.2d, v5.2d, v7.2d\n" \
+          "fabd v16.2d, v16.2d, v18.2d\n" \
+          "fabd v17.2d, v17.2d, v19.2d\n" \
+          "fadd v0.2d, v0.2d, v4.2d\n" \
+          "fadd v1.2d, v1.2d, v5.2d\n" \
+          "fadd v2.2d, v2.2d, v16.2d\n" \
+          "fadd v3.2d, v3.2d, v17.2d\n" \
+          "b.ne 1b\n" \
+          "fadd v0.2d, v0.2d, v1.2d\n" \
+          "fadd v2.2d, v2.2d, v3.2d\n" \
+          "fadd v0.2d, v0.2d, v2.2d\n" \
+          "faddp ${0:d}, v0.2d\n"
+                : "=&w"(sum)
+                : "r"(pa), "r"(pb), "r"(iters)
+                : "x9", "x10", "x11",
+                  "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+                  "v16", "v17", "v18", "v19", "cc", "memory"
+        )
+        i = limit
+      end
+    {% else %}
+      limit = n & ~3
+      s0 = 0.0
+      s1 = 0.0
+      s2 = 0.0
+      s3 = 0.0
 
-    sum = (s0 + s1) + (s2 + s3)
+      while i < limit
+        s0 += (pa[i] - pb[i]).abs
+        s1 += (pa[i + 1] - pb[i + 1]).abs
+        s2 += (pa[i + 2] - pb[i + 2]).abs
+        s3 += (pa[i + 3] - pb[i + 3]).abs
+        i += 4
+      end
+
+      sum = (s0 + s1) + (s2 + s3)
+    {% end %}
+
     while i < n
       sum += (pa[i] - pb[i]).abs
       i += 1
@@ -593,25 +1420,25 @@ module VectorDistance
           "ldp q22, q23, [x10], #32\n" \
           "subs x11, x11, #1\n" \
           "fcvtl v24.2d, v20.2s\n" \
-          "fcvtl2 v25.2d, v20.4s\n" \
-          "fcvtl v26.2d, v21.2s\n" \
-          "fcvtl2 v27.2d, v21.4s\n" \
-          "fcvtl v28.2d, v22.2s\n" \
-          "fcvtl2 v29.2d, v22.4s\n" \
-          "fcvtl v30.2d, v23.2s\n" \
-          "fcvtl2 v31.2d, v23.4s\n" \
-          "fmla v0.2d, v24.2d, v28.2d\n" \
-          "fmla v1.2d, v25.2d, v29.2d\n" \
-          "fmla v2.2d, v26.2d, v30.2d\n" \
-          "fmla v3.2d, v27.2d, v31.2d\n" \
+          "fcvtl v25.2d, v22.2s\n" \
+          "fcvtl2 v26.2d, v20.4s\n" \
+          "fcvtl2 v27.2d, v22.4s\n" \
+          "fmla v0.2d, v24.2d, v25.2d\n" \
           "fmla v4.2d, v24.2d, v24.2d\n" \
-          "fmla v5.2d, v25.2d, v25.2d\n" \
-          "fmla v6.2d, v26.2d, v26.2d\n" \
-          "fmla v7.2d, v27.2d, v27.2d\n" \
-          "fmla v16.2d, v28.2d, v28.2d\n" \
-          "fmla v17.2d, v29.2d, v29.2d\n" \
-          "fmla v18.2d, v30.2d, v30.2d\n" \
-          "fmla v19.2d, v31.2d, v31.2d\n" \
+          "fmla v16.2d, v25.2d, v25.2d\n" \
+          "fmla v1.2d, v26.2d, v27.2d\n" \
+          "fmla v5.2d, v26.2d, v26.2d\n" \
+          "fmla v17.2d, v27.2d, v27.2d\n" \
+          "fcvtl v24.2d, v21.2s\n" \
+          "fcvtl v25.2d, v23.2s\n" \
+          "fcvtl2 v26.2d, v21.4s\n" \
+          "fcvtl2 v27.2d, v23.4s\n" \
+          "fmla v2.2d, v24.2d, v25.2d\n" \
+          "fmla v6.2d, v24.2d, v24.2d\n" \
+          "fmla v18.2d, v25.2d, v25.2d\n" \
+          "fmla v3.2d, v26.2d, v27.2d\n" \
+          "fmla v7.2d, v26.2d, v26.2d\n" \
+          "fmla v19.2d, v27.2d, v27.2d\n" \
           "b.ne 1b\n" \
           "fadd v0.2d, v0.2d, v1.2d\n" \
           "fadd v2.2d, v2.2d, v3.2d\n" \
@@ -630,7 +1457,7 @@ module VectorDistance
                 : "x9", "x10", "x11",
                   "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
                   "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
-                  "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31",
+                  "v24", "v25", "v26", "v27",
                   "cc", "memory"
         )
         i = limit
@@ -881,25 +1708,65 @@ module VectorDistance
 
     pa = a.to_unsafe
     i = 0
-    limit = n & ~3
-    s0 = 0.0
-    s1 = 0.0
-    s2 = 0.0
-    s3 = 0.0
+    sum = 0.0
 
-    while i < limit
-      v0 = pa[i].to_f64
-      v1 = pa[i + 1].to_f64
-      v2 = pa[i + 2].to_f64
-      v3 = pa[i + 3].to_f64
-      s0 += v0 * v0
-      s1 += v1 * v1
-      s2 += v2 * v2
-      s3 += v3 * v3
-      i += 4
-    end
+    {% if flag?(:aarch64) %}
+      limit = n & ~7
+      if limit > 0
+        iters = (limit >> 3).to_u64
+        asm(
+          "movi v0.2d, #0\n" \
+          "movi v1.2d, #0\n" \
+          "movi v2.2d, #0\n" \
+          "movi v3.2d, #0\n" \
+          "mov x9, $1\n" \
+          "mov x11, $2\n" \
+          "1:\n" \
+          "ldp q4, q5, [x9], #32\n" \
+          "subs x11, x11, #1\n" \
+          "fcvtl v16.2d, v4.2s\n" \
+          "fcvtl2 v17.2d, v4.4s\n" \
+          "fcvtl v18.2d, v5.2s\n" \
+          "fcvtl2 v19.2d, v5.4s\n" \
+          "fmla v0.2d, v16.2d, v16.2d\n" \
+          "fmla v1.2d, v17.2d, v17.2d\n" \
+          "fmla v2.2d, v18.2d, v18.2d\n" \
+          "fmla v3.2d, v19.2d, v19.2d\n" \
+          "b.ne 1b\n" \
+          "fadd v0.2d, v0.2d, v1.2d\n" \
+          "fadd v2.2d, v2.2d, v3.2d\n" \
+          "fadd v0.2d, v0.2d, v2.2d\n" \
+          "faddp ${0:d}, v0.2d\n"
+                : "=&w"(sum)
+                : "r"(pa), "r"(iters)
+                : "x9", "x11",
+                  "v0", "v1", "v2", "v3", "v4", "v5",
+                  "v16", "v17", "v18", "v19", "cc", "memory"
+        )
+        i = limit
+      end
+    {% else %}
+      limit = n & ~3
+      s0 = 0.0
+      s1 = 0.0
+      s2 = 0.0
+      s3 = 0.0
 
-    sum = (s0 + s1) + (s2 + s3)
+      while i < limit
+        v0 = pa[i].to_f64
+        v1 = pa[i + 1].to_f64
+        v2 = pa[i + 2].to_f64
+        v3 = pa[i + 3].to_f64
+        s0 += v0 * v0
+        s1 += v1 * v1
+        s2 += v2 * v2
+        s3 += v3 * v3
+        i += 4
+      end
+
+      sum = (s0 + s1) + (s2 + s3)
+    {% end %}
+
     while i < n
       v = pa[i].to_f64
       sum += v * v
@@ -915,25 +1782,61 @@ module VectorDistance
 
     pa = a.to_unsafe
     i = 0
-    limit = n & ~3
-    s0 = 0.0
-    s1 = 0.0
-    s2 = 0.0
-    s3 = 0.0
+    sum = 0.0
 
-    while i < limit
-      v0 = pa[i]
-      v1 = pa[i + 1]
-      v2 = pa[i + 2]
-      v3 = pa[i + 3]
-      s0 += v0 * v0
-      s1 += v1 * v1
-      s2 += v2 * v2
-      s3 += v3 * v3
-      i += 4
-    end
+    {% if flag?(:aarch64) %}
+      limit = n & ~7
+      if limit > 0
+        iters = (limit >> 3).to_u64
+        asm(
+          "movi v0.2d, #0\n" \
+          "movi v1.2d, #0\n" \
+          "movi v2.2d, #0\n" \
+          "movi v3.2d, #0\n" \
+          "mov x9, $1\n" \
+          "mov x11, $2\n" \
+          "1:\n" \
+          "ldp q4, q5, [x9], #32\n" \
+          "ldp q6, q7, [x9], #32\n" \
+          "subs x11, x11, #1\n" \
+          "fmla v0.2d, v4.2d, v4.2d\n" \
+          "fmla v1.2d, v5.2d, v5.2d\n" \
+          "fmla v2.2d, v6.2d, v6.2d\n" \
+          "fmla v3.2d, v7.2d, v7.2d\n" \
+          "b.ne 1b\n" \
+          "fadd v0.2d, v0.2d, v1.2d\n" \
+          "fadd v2.2d, v2.2d, v3.2d\n" \
+          "fadd v0.2d, v0.2d, v2.2d\n" \
+          "faddp ${0:d}, v0.2d\n"
+                : "=&w"(sum)
+                : "r"(pa), "r"(iters)
+                : "x9", "x11",
+                  "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "cc", "memory"
+        )
+        i = limit
+      end
+    {% else %}
+      limit = n & ~3
+      s0 = 0.0
+      s1 = 0.0
+      s2 = 0.0
+      s3 = 0.0
 
-    sum = (s0 + s1) + (s2 + s3)
+      while i < limit
+        v0 = pa[i]
+        v1 = pa[i + 1]
+        v2 = pa[i + 2]
+        v3 = pa[i + 3]
+        s0 += v0 * v0
+        s1 += v1 * v1
+        s2 += v2 * v2
+        s3 += v3 * v3
+        i += 4
+      end
+
+      sum = (s0 + s1) + (s2 + s3)
+    {% end %}
+
     while i < n
       v = pa[i]
       sum += v * v

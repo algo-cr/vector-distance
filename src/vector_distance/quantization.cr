@@ -33,6 +33,14 @@ module VectorDistance
     pb = b.to_unsafe
     dist = 0
     i = 0
+    limit = n & ~3
+    while i < limit
+      dist += (pa[i] ^ pb[i]).popcount.to_i32 +
+              (pa[i + 1] ^ pb[i + 1]).popcount.to_i32 +
+              (pa[i + 2] ^ pb[i + 2]).popcount.to_i32 +
+              (pa[i + 3] ^ pb[i + 3]).popcount.to_i32
+      i += 4
+    end
     while i < n
       dist += (pa[i] ^ pb[i]).popcount.to_i32
       i += 1
@@ -54,11 +62,13 @@ module VectorDistance
     getter mins : Array(Float32)
     getter scales : Array(Float32)
     getter inv_scales : Array(Float32)
+    getter offsets : Array(Float32)
 
     def initialize
       @mins = [] of Float32
       @scales = [] of Float32
       @inv_scales = [] of Float32
+      @offsets = [] of Float32
     end
 
     def train(vectors : Array(Array(Float32))) : Nil
@@ -92,6 +102,9 @@ module VectorDistance
       @inv_scales = Array(Float32).new(dim) do |d|
         s = @scales[d]
         s > 0.0_f32 ? (1.0_f32 / s) : 0.0_f32
+      end
+      @offsets = Array(Float32).new(dim) do |d|
+        @mins[d] + 128.0_f32 * @scales[d]
       end
       @trained = true
     end
@@ -139,19 +152,102 @@ module VectorDistance
       raise Error.new("ScalarQuantizer must be trained before distance evaluation") unless @trained
       raise ArgumentError.new("Query dimension mismatch: expected #{@dimension}, got #{query.size}") unless query.size == @dimension
       raise ArgumentError.new("Code dimension mismatch: expected #{@dimension}, got #{code.size}") unless code.size == @dimension
-      qptr = query.to_unsafe
-      cptr = code.to_unsafe
-      mins = @mins.to_unsafe
+      asymmetric_l2_squared_ptr(query.to_unsafe, code.to_unsafe)
+    end
+
+    @[AlwaysInline]
+    def asymmetric_l2_squared_ptr(qptr : Pointer(Float32), cptr : Pointer(Int8)) : Float64
+      dim = @dimension
+      offsets = @offsets.to_unsafe
       scales = @scales.to_unsafe
-      sum = 0.0
       d = 0
-      while d < @dimension
-        v = mins[d] + (cptr[d].to_i32 + 128).to_f32 * scales[d]
+      sum = 0.0_f32
+      {% if flag?(:aarch64) %}
+        limit16 = dim & ~15
+        if limit16 > 0
+          iters = (limit16 >> 4).to_u64
+          asm(
+            "movi v0.4s, #0\n" \
+            "movi v1.4s, #0\n" \
+            "movi v2.4s, #0\n" \
+            "movi v3.4s, #0\n" \
+            "mov x9, $1\n" \
+            "mov x10, $2\n" \
+            "mov x11, $3\n" \
+            "mov x12, $4\n" \
+            "mov x13, $5\n" \
+            "1:\n" \
+            "ldr q16, [x10], #16\n" \
+            "ldp q4, q5, [x11], #32\n" \
+            "ldp q6, q7, [x9], #32\n" \
+            "subs x13, x13, #1\n" \
+            "fsub v4.4s, v6.4s, v4.4s\n" \
+            "fsub v5.4s, v7.4s, v5.4s\n" \
+            "sxtl v17.8h, v16.8b\n" \
+            "sxtl2 v16.8h, v16.16b\n" \
+            "sxtl v18.4s, v17.4h\n" \
+            "sxtl2 v19.4s, v17.8h\n" \
+            "sxtl v20.4s, v16.4h\n" \
+            "sxtl2 v21.4s, v16.8h\n" \
+            "scvtf v18.4s, v18.4s\n" \
+            "scvtf v19.4s, v19.4s\n" \
+            "scvtf v20.4s, v20.4s\n" \
+            "scvtf v21.4s, v21.4s\n" \
+            "ldp q6, q7, [x12], #32\n" \
+            "fmls v4.4s, v18.4s, v6.4s\n" \
+            "fmls v5.4s, v19.4s, v7.4s\n" \
+            "fmla v0.4s, v4.4s, v4.4s\n" \
+            "fmla v1.4s, v5.4s, v5.4s\n" \
+            "ldp q4, q5, [x11], #32\n" \
+            "ldp q6, q7, [x9], #32\n" \
+            "fsub v4.4s, v6.4s, v4.4s\n" \
+            "fsub v5.4s, v7.4s, v5.4s\n" \
+            "ldp q6, q7, [x12], #32\n" \
+            "fmls v4.4s, v20.4s, v6.4s\n" \
+            "fmls v5.4s, v21.4s, v7.4s\n" \
+            "fmla v2.4s, v4.4s, v4.4s\n" \
+            "fmla v3.4s, v5.4s, v5.4s\n" \
+            "b.ne 1b\n" \
+            "fadd v0.4s, v0.4s, v1.4s\n" \
+            "fadd v2.4s, v2.4s, v3.4s\n" \
+            "fadd v0.4s, v0.4s, v2.4s\n" \
+            "faddp v0.4s, v0.4s, v0.4s\n" \
+            "faddp ${0:s}, v0.2s\n"
+                  : "=&w"(sum)
+                  : "r"(qptr), "r"(cptr), "r"(offsets), "r"(scales), "r"(iters)
+                  : "x9", "x10", "x11", "x12", "x13",
+                    "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+                    "v16", "v17", "v18", "v19", "v20", "v21", "cc", "memory"
+          )
+          d = limit16
+        end
+      {% else %}
+        limit4 = dim & ~3
+        s0 = 0.0_f32
+        s1 = 0.0_f32
+        s2 = 0.0_f32
+        s3 = 0.0_f32
+        while d < limit4
+          df0 = qptr[d] - (offsets[d] + cptr[d].to_f32 * scales[d])
+          df1 = qptr[d + 1] - (offsets[d + 1] + cptr[d + 1].to_f32 * scales[d + 1])
+          df2 = qptr[d + 2] - (offsets[d + 2] + cptr[d + 2].to_f32 * scales[d + 2])
+          df3 = qptr[d + 3] - (offsets[d + 3] + cptr[d + 3].to_f32 * scales[d + 3])
+          s0 += df0 * df0
+          s1 += df1 * df1
+          s2 += df2 * df2
+          s3 += df3 * df3
+          d += 4
+        end
+        sum = (s0 + s1) + (s2 + s3)
+      {% end %}
+      res = sum.to_f64
+      while d < dim
+        v = offsets[d] + cptr[d].to_f32 * scales[d]
         diff = qptr[d].to_f64 - v.to_f64
-        sum += diff * diff
+        res += diff * diff
         d += 1
       end
-      sum
+      res
     end
 
     # Computes asymmetric inner product between full-precision `query` and SQ8 `code`.
@@ -159,18 +255,455 @@ module VectorDistance
       raise Error.new("ScalarQuantizer must be trained before distance evaluation") unless @trained
       raise ArgumentError.new("Query dimension mismatch: expected #{@dimension}, got #{query.size}") unless query.size == @dimension
       raise ArgumentError.new("Code dimension mismatch: expected #{@dimension}, got #{code.size}") unless code.size == @dimension
-      qptr = query.to_unsafe
-      cptr = code.to_unsafe
-      mins = @mins.to_unsafe
+      asymmetric_dot_product_ptr(query.to_unsafe, code.to_unsafe)
+    end
+
+    @[AlwaysInline]
+    def asymmetric_dot_product_ptr(qptr : Pointer(Float32), cptr : Pointer(Int8)) : Float64
+      dim = @dimension
+      offsets = @offsets.to_unsafe
       scales = @scales.to_unsafe
-      dot = 0.0
       d = 0
-      while d < @dimension
-        v = mins[d] + (cptr[d].to_i32 + 128).to_f32 * scales[d]
-        dot += qptr[d].to_f64 * v.to_f64
+      sum = 0.0_f32
+      {% if flag?(:aarch64) %}
+        limit16 = dim & ~15
+        if limit16 > 0
+          iters = (limit16 >> 4).to_u64
+          asm(
+            "movi v0.4s, #0\n" \
+            "movi v1.4s, #0\n" \
+            "movi v2.4s, #0\n" \
+            "movi v3.4s, #0\n" \
+            "mov x9, $1\n" \
+            "mov x10, $2\n" \
+            "mov x11, $3\n" \
+            "mov x12, $4\n" \
+            "mov x13, $5\n" \
+            "1:\n" \
+            "ldr q16, [x10], #16\n" \
+            "ldp q4, q5, [x11], #32\n" \
+            "ldp q6, q7, [x12], #32\n" \
+            "subs x13, x13, #1\n" \
+            "sxtl v17.8h, v16.8b\n" \
+            "sxtl2 v16.8h, v16.16b\n" \
+            "sxtl v18.4s, v17.4h\n" \
+            "sxtl2 v19.4s, v17.8h\n" \
+            "sxtl v20.4s, v16.4h\n" \
+            "sxtl2 v21.4s, v16.8h\n" \
+            "scvtf v18.4s, v18.4s\n" \
+            "scvtf v19.4s, v19.4s\n" \
+            "scvtf v20.4s, v20.4s\n" \
+            "scvtf v21.4s, v21.4s\n" \
+            "fmla v4.4s, v18.4s, v6.4s\n" \
+            "fmla v5.4s, v19.4s, v7.4s\n" \
+            "ldp q6, q7, [x9], #32\n" \
+            "fmla v0.4s, v6.4s, v4.4s\n" \
+            "fmla v1.4s, v7.4s, v5.4s\n" \
+            "ldp q4, q5, [x11], #32\n" \
+            "ldp q6, q7, [x12], #32\n" \
+            "fmla v4.4s, v20.4s, v6.4s\n" \
+            "fmla v5.4s, v21.4s, v7.4s\n" \
+            "ldp q6, q7, [x9], #32\n" \
+            "fmla v2.4s, v6.4s, v4.4s\n" \
+            "fmla v3.4s, v7.4s, v5.4s\n" \
+            "b.ne 1b\n" \
+            "fadd v0.4s, v0.4s, v1.4s\n" \
+            "fadd v2.4s, v2.4s, v3.4s\n" \
+            "fadd v0.4s, v0.4s, v2.4s\n" \
+            "faddp v0.4s, v0.4s, v0.4s\n" \
+            "faddp ${0:s}, v0.2s\n"
+                  : "=&w"(sum)
+                  : "r"(qptr), "r"(cptr), "r"(offsets), "r"(scales), "r"(iters)
+                  : "x9", "x10", "x11", "x12", "x13",
+                    "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+                    "v16", "v17", "v18", "v19", "v20", "v21", "cc", "memory"
+          )
+          d = limit16
+        end
+      {% else %}
+        limit4 = dim & ~3
+        s0 = 0.0_f32
+        s1 = 0.0_f32
+        s2 = 0.0_f32
+        s3 = 0.0_f32
+        while d < limit4
+          s0 += qptr[d] * (offsets[d] + cptr[d].to_f32 * scales[d])
+          s1 += qptr[d + 1] * (offsets[d + 1] + cptr[d + 1].to_f32 * scales[d + 1])
+          s2 += qptr[d + 2] * (offsets[d + 2] + cptr[d + 2].to_f32 * scales[d + 2])
+          s3 += qptr[d + 3] * (offsets[d + 3] + cptr[d + 3].to_f32 * scales[d + 3])
+          d += 4
+        end
+        sum = (s0 + s1) + (s2 + s3)
+      {% end %}
+      res = sum.to_f64
+      while d < dim
+        v = offsets[d] + cptr[d].to_f32 * scales[d]
+        res += qptr[d].to_f64 * v.to_f64
         d += 1
       end
-      dot
+      res
+    end
+
+    # Fast dot product of pre-scaled `Float32` query weights with an `Int8` SQ8 code:
+    # `sum(qs[d] * code[d])`. Used for O(1)-stream query scans when `query_base` and
+    # `qs[d] = query[d] * scales[d]` are precomputed once per query.
+    @[AlwaysInline]
+    def self.dot_f32_i8_ptr(qs : Pointer(Float32), code : Pointer(Int8), n : Int32) : Float32
+      d = 0
+      sum = 0.0_f32
+      {% if flag?(:aarch64) %}
+        limit16 = n & ~15
+        if limit16 > 0
+          iters = (limit16 >> 4).to_u64
+          asm(
+            "movi v0.4s, #0\n" \
+            "movi v1.4s, #0\n" \
+            "movi v2.4s, #0\n" \
+            "movi v3.4s, #0\n" \
+            "mov x9, $1\n" \
+            "mov x10, $2\n" \
+            "mov x11, $3\n" \
+            "1:\n" \
+            "ldr q16, [x10], #16\n" \
+            "ldp q4, q5, [x9], #32\n" \
+            "ldp q6, q7, [x9], #32\n" \
+            "subs x11, x11, #1\n" \
+            "sxtl v17.8h, v16.8b\n" \
+            "sxtl2 v16.8h, v16.16b\n" \
+            "sxtl v18.4s, v17.4h\n" \
+            "sxtl2 v19.4s, v17.8h\n" \
+            "sxtl v20.4s, v16.4h\n" \
+            "sxtl2 v21.4s, v16.8h\n" \
+            "scvtf v18.4s, v18.4s\n" \
+            "scvtf v19.4s, v19.4s\n" \
+            "scvtf v20.4s, v20.4s\n" \
+            "scvtf v21.4s, v21.4s\n" \
+            "fmla v0.4s, v4.4s, v18.4s\n" \
+            "fmla v1.4s, v5.4s, v19.4s\n" \
+            "fmla v2.4s, v6.4s, v20.4s\n" \
+            "fmla v3.4s, v7.4s, v21.4s\n" \
+            "b.ne 1b\n" \
+            "fadd v0.4s, v0.4s, v1.4s\n" \
+            "fadd v2.4s, v2.4s, v3.4s\n" \
+            "fadd v0.4s, v0.4s, v2.4s\n" \
+            "faddp v0.4s, v0.4s, v0.4s\n" \
+            "faddp ${0:s}, v0.2s\n"
+                  : "=&w"(sum)
+                  : "r"(qs), "r"(code), "r"(iters)
+                  : "x9", "x10", "x11",
+                    "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+                    "v16", "v17", "v18", "v19", "v20", "v21", "cc", "memory"
+          )
+          d = limit16
+        end
+      {% else %}
+        limit4 = n & ~3
+        s0 = 0.0_f32
+        s1 = 0.0_f32
+        s2 = 0.0_f32
+        s3 = 0.0_f32
+        while d < limit4
+          s0 += qs[d] * code[d].to_f32
+          s1 += qs[d + 1] * code[d + 1].to_f32
+          s2 += qs[d + 2] * code[d + 2].to_f32
+          s3 += qs[d + 3] * code[d + 3].to_f32
+          d += 4
+        end
+        sum = (s0 + s1) + (s2 + s3)
+      {% end %}
+      while d < n
+        sum += qs[d] * code[d].to_f32
+        d += 1
+      end
+      sum
+    end
+
+    # Fast Int16 x Int8 dot product using baseline ARMv8.0 NEON `smlal` (16-bit query
+    # precision, 6 NEON ops per 16 dims).
+    @[AlwaysInline]
+    def self.dot_i16_i8_ptr(qi : Pointer(Int16), code : Pointer(Int8), n : Int32) : Int32
+      d = 0
+      sum = 0
+      {% if flag?(:aarch64) %}
+        limit16 = n & ~15
+        if limit16 > 0
+          iters = (limit16 >> 4).to_u64
+          asm(
+            "movi v0.4s, #0\n" \
+            "movi v1.4s, #0\n" \
+            "mov x9, $1\n" \
+            "mov x10, $2\n" \
+            "mov x11, $3\n" \
+            "1:\n" \
+            "ldp q4, q5, [x9], #32\n" \
+            "ldr q6, [x10], #16\n" \
+            "subs x11, x11, #1\n" \
+            "sxtl v7.8h, v6.8b\n" \
+            "sxtl2 v6.8h, v6.16b\n" \
+            "smlal v0.4s, v4.4h, v7.4h\n" \
+            "smlal2 v0.4s, v4.8h, v7.8h\n" \
+            "smlal v1.4s, v5.4h, v6.4h\n" \
+            "smlal2 v1.4s, v5.8h, v6.8h\n" \
+            "b.ne 1b\n" \
+            "add v0.4s, v0.4s, v1.4s\n" \
+            "addv s0, v0.4s\n" \
+            "fmov ${0:w}, s0\n"
+                  : "=&r"(sum)
+                  : "r"(qi), "r"(code), "r"(iters)
+                  : "x9", "x10", "x11", "v0", "v1", "v4", "v5", "v6", "v7", "cc", "memory"
+          )
+          d = limit16
+        end
+      {% end %}
+      while d < n
+        sum += qi[d].to_i32 * code[d].to_i32
+        d += 1
+      end
+      sum
+    end
+
+    # Batched 4-way Int16 x Int8 dot product: loads 16 `Int16` query weights once and
+    # accumulates 4 `Int8` SQ8 codes simultaneously using baseline ARMv8.0 NEON `smlal`.
+    @[AlwaysInline]
+    def self.dot_i16_i8_ptr_x4(
+      qi : Pointer(Int16),
+      c0 : Pointer(Int8),
+      c1 : Pointer(Int8),
+      c2 : Pointer(Int8),
+      c3 : Pointer(Int8),
+      n : Int32,
+    ) : {Int32, Int32, Int32, Int32}
+      {% if flag?(:aarch64) %}
+        d = 0
+        r0 = 0
+        r1 = 0
+        r2 = 0
+        r3 = 0
+        limit16 = n & ~15
+        if limit16 > 0
+          iters = (limit16 >> 4).to_u64
+          asm(
+            "movi v0.4s, #0\n" \
+            "movi v1.4s, #0\n" \
+            "movi v2.4s, #0\n" \
+            "movi v3.4s, #0\n" \
+            "movi v4.4s, #0\n" \
+            "movi v5.4s, #0\n" \
+            "movi v6.4s, #0\n" \
+            "movi v7.4s, #0\n" \
+            "mov x9, $4\n" \
+            "mov x10, $5\n" \
+            "mov x11, $6\n" \
+            "mov x12, $7\n" \
+            "mov x13, $8\n" \
+            "mov x14, $9\n" \
+            "1:\n" \
+            "ldp q16, q17, [x9], #32\n" \
+            "ldr q18, [x10], #16\n" \
+            "ldr q20, [x11], #16\n" \
+            "ldr q22, [x12], #16\n" \
+            "ldr q24, [x13], #16\n" \
+            "subs x14, x14, #1\n" \
+            "sxtl v19.8h, v18.8b\n" \
+            "sxtl2 v18.8h, v18.16b\n" \
+            "sxtl v21.8h, v20.8b\n" \
+            "sxtl2 v20.8h, v20.16b\n" \
+            "sxtl v23.8h, v22.8b\n" \
+            "sxtl2 v22.8h, v22.16b\n" \
+            "sxtl v25.8h, v24.8b\n" \
+            "sxtl2 v24.8h, v24.16b\n" \
+            "smlal v0.4s, v16.4h, v19.4h\n" \
+            "smlal v1.4s, v17.4h, v18.4h\n" \
+            "smlal v2.4s, v16.4h, v21.4h\n" \
+            "smlal v3.4s, v17.4h, v20.4h\n" \
+            "smlal v4.4s, v16.4h, v23.4h\n" \
+            "smlal v5.4s, v17.4h, v22.4h\n" \
+            "smlal v6.4s, v16.4h, v25.4h\n" \
+            "smlal v7.4s, v17.4h, v24.4h\n" \
+            "smlal2 v0.4s, v16.8h, v19.8h\n" \
+            "smlal2 v1.4s, v17.8h, v18.8h\n" \
+            "smlal2 v2.4s, v16.8h, v21.8h\n" \
+            "smlal2 v3.4s, v17.8h, v20.8h\n" \
+            "smlal2 v4.4s, v16.8h, v23.8h\n" \
+            "smlal2 v5.4s, v17.8h, v22.8h\n" \
+            "smlal2 v6.4s, v16.8h, v25.8h\n" \
+            "smlal2 v7.4s, v17.8h, v24.8h\n" \
+            "b.ne 1b\n" \
+            "add v0.4s, v0.4s, v1.4s\n" \
+            "add v2.4s, v2.4s, v3.4s\n" \
+            "add v4.4s, v4.4s, v5.4s\n" \
+            "add v6.4s, v6.4s, v7.4s\n" \
+            "addv s0, v0.4s\n" \
+            "addv s2, v2.4s\n" \
+            "addv s4, v4.4s\n" \
+            "addv s6, v6.4s\n" \
+            "fmov ${0:w}, s0\n" \
+            "fmov ${1:w}, s2\n" \
+            "fmov ${2:w}, s4\n" \
+            "fmov ${3:w}, s6\n"
+                  : "=&r"(r0), "=&r"(r1), "=&r"(r2), "=&r"(r3)
+                  : "r"(qi), "r"(c0), "r"(c1), "r"(c2), "r"(c3), "r"(iters)
+                  : "x9", "x10", "x11", "x12", "x13", "x14",
+                    "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+                    "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25",
+                    "cc", "memory"
+          )
+          d = limit16
+        end
+        while d < n
+          qv = qi[d].to_i32
+          r0 += qv * c0[d].to_i32
+          r1 += qv * c1[d].to_i32
+          r2 += qv * c2[d].to_i32
+          r3 += qv * c3[d].to_i32
+          d += 1
+        end
+        {r0, r1, r2, r3}
+      {% else %}
+        {
+          dot_i16_i8_ptr(qi, c0, n),
+          dot_i16_i8_ptr(qi, c1, n),
+          dot_i16_i8_ptr(qi, c2, n),
+          dot_i16_i8_ptr(qi, c3, n),
+        }
+      {% end %}
+    end
+
+    # Batched 4-way Int8 x Int8 dot product using baseline ARMv8.0 NEON `smull`/`smull2` + `sadalp`
+    # (exact for all `Int8` values including -128 * -128; 4 NEON ops per 16 dims per vector).
+    @[AlwaysInline]
+    def self.dot_i8_i8_ptr_x4(
+      qi : Pointer(Int8),
+      c0 : Pointer(Int8),
+      c1 : Pointer(Int8),
+      c2 : Pointer(Int8),
+      c3 : Pointer(Int8),
+      n : Int32,
+    ) : {Int32, Int32, Int32, Int32}
+      {% if flag?(:aarch64) %}
+        d = 0
+        r0 = 0
+        r1 = 0
+        r2 = 0
+        r3 = 0
+        limit16 = n & ~15
+        if limit16 > 0
+          iters = (limit16 >> 4).to_u64
+          asm(
+            "movi v0.4s, #0\n" \
+            "movi v1.4s, #0\n" \
+            "movi v2.4s, #0\n" \
+            "movi v3.4s, #0\n" \
+            "mov x9, $4\n" \
+            "mov x10, $5\n" \
+            "mov x11, $6\n" \
+            "mov x12, $7\n" \
+            "mov x13, $8\n" \
+            "mov x14, $9\n" \
+            "1:\n" \
+            "ldr q16, [x9], #16\n" \
+            "ldr q17, [x10], #16\n" \
+            "ldr q18, [x11], #16\n" \
+            "ldr q19, [x12], #16\n" \
+            "ldr q20, [x13], #16\n" \
+            "subs x14, x14, #1\n" \
+            "smull v4.8h, v16.8b, v17.8b\n" \
+            "smull2 v5.8h, v16.16b, v17.16b\n" \
+            "smull v6.8h, v16.8b, v18.8b\n" \
+            "smull2 v7.8h, v16.16b, v18.16b\n" \
+            "sadalp v0.4s, v4.8h\n" \
+            "sadalp v0.4s, v5.8h\n" \
+            "sadalp v1.4s, v6.8h\n" \
+            "sadalp v1.4s, v7.8h\n" \
+            "smull v4.8h, v16.8b, v19.8b\n" \
+            "smull2 v5.8h, v16.16b, v19.16b\n" \
+            "smull v6.8h, v16.8b, v20.8b\n" \
+            "smull2 v7.8h, v16.16b, v20.16b\n" \
+            "sadalp v2.4s, v4.8h\n" \
+            "sadalp v2.4s, v5.8h\n" \
+            "sadalp v3.4s, v6.8h\n" \
+            "sadalp v3.4s, v7.8h\n" \
+            "b.ne 1b\n" \
+            "addv s0, v0.4s\n" \
+            "addv s1, v1.4s\n" \
+            "addv s2, v2.4s\n" \
+            "addv s3, v3.4s\n" \
+            "fmov ${0:w}, s0\n" \
+            "fmov ${1:w}, s1\n" \
+            "fmov ${2:w}, s2\n" \
+            "fmov ${3:w}, s3\n"
+                  : "=&r"(r0), "=&r"(r1), "=&r"(r2), "=&r"(r3)
+                  : "r"(qi), "r"(c0), "r"(c1), "r"(c2), "r"(c3), "r"(iters)
+                  : "x9", "x10", "x11", "x12", "x13", "x14",
+                    "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+                    "v16", "v17", "v18", "v19", "v20",
+                    "cc", "memory"
+          )
+          d = limit16
+        end
+        while d < n
+          qv = qi[d].to_i32
+          r0 += qv * c0[d].to_i32
+          r1 += qv * c1[d].to_i32
+          r2 += qv * c2[d].to_i32
+          r3 += qv * c3[d].to_i32
+          d += 1
+        end
+        {r0, r1, r2, r3}
+      {% else %}
+        r0 = 0
+        r1 = 0
+        r2 = 0
+        r3 = 0
+        d = 0
+        while d < n
+          qv = qi[d].to_i32
+          r0 += qv * c0[d].to_i32
+          r1 += qv * c1[d].to_i32
+          r2 += qv * c2[d].to_i32
+          r3 += qv * c3[d].to_i32
+          d += 1
+        end
+        {r0, r1, r2, r3}
+      {% end %}
+    end
+
+    @[AlwaysInline]
+    def self.dot_i8_i8_ptr(qi : Pointer(Int8), code : Pointer(Int8), n : Int32) : Int32
+      d = 0
+      sum = 0
+      {% if flag?(:aarch64) %}
+        limit16 = n & ~15
+        if limit16 > 0
+          iters = (limit16 >> 4).to_u64
+          asm(
+            "movi v0.4s, #0\n" \
+            "mov x9, $1\n" \
+            "mov x10, $2\n" \
+            "mov x11, $3\n" \
+            "1:\n" \
+            "ldr q4, [x9], #16\n" \
+            "ldr q5, [x10], #16\n" \
+            "subs x11, x11, #1\n" \
+            "smull v6.8h, v4.8b, v5.8b\n" \
+            "smull2 v7.8h, v4.16b, v5.16b\n" \
+            "sadalp v0.4s, v6.8h\n" \
+            "sadalp v0.4s, v7.8h\n" \
+            "b.ne 1b\n" \
+            "addv s0, v0.4s\n" \
+            "fmov ${0:w}, s0\n"
+                  : "=&r"(sum)
+                  : "r"(qi), "r"(code), "r"(iters)
+                  : "x9", "x10", "x11", "v0", "v4", "v5", "v6", "v7", "cc", "memory"
+          )
+          d = limit16
+        end
+      {% end %}
+      while d < n
+        sum += qi[d].to_i32 * code[d].to_i32
+        d += 1
+      end
+      sum
     end
   end
 
@@ -247,32 +780,32 @@ module VectorDistance
       # Scratch buffers reused across all subspaces
       sub_vecs = Array(Float32).new(n * @sub_dim, 0.0_f32)
       sv_ptr = sub_vecs.to_unsafe
-      min_d2 = Array(Float64).new(n, Float64::INFINITY)
+      min_d2 = Array(Float32).new(n, Float32::INFINITY)
+      md2_ptr = min_d2.to_unsafe
       assign = Array(Int32).new(n, 0)
-      sums = Array(Float64).new(k * @sub_dim, 0.0)
+      assign_ptr = assign.to_unsafe
+      sums = Array(Float32).new(k * @sub_dim, 0.0_f32)
+      sums_ptr = sums.to_unsafe
       counts = Array(Int32).new(k, 0)
+      counts_ptr = counts.to_unsafe
+      sd = @sub_dim
 
       @m.times do |sub|
-        sub_off = sub * @sub_dim
+        sub_off = sub * sd
         n.times do |i|
-          (sv_ptr + i.to_i64 * @sub_dim).copy_from(data + i.to_i64 * dim + sub_off, @sub_dim)
+          (sv_ptr + i.to_i64 * sd).copy_from(data + i.to_i64 * dim + sub_off, sd)
         end
 
-        cptr = cb_ptr + (sub.to_i64 * k * @sub_dim)
+        cptr = cb_ptr + (sub.to_i64 * k * sd)
 
         # k-means++ seeding for subspace `sub`
         first = (@rng.next_u % n.to_u32).to_i32
-        cptr.copy_from(sv_ptr + first.to_i64 * @sub_dim, @sub_dim)
+        cptr.copy_from(sv_ptr + first.to_i64 * sd, sd)
 
-        min_d2.fill(Float64::INFINITY)
+        min_d2.fill(Float32::INFINITY)
         (1...k).each do |ci|
-          prev_c = cptr + (ci - 1).to_i64 * @sub_dim
-          total_d2 = 0.0
-          n.times do |i|
-            d2 = VectorDistance.l2_squared_f32_ptr(sv_ptr + i.to_i64 * @sub_dim, prev_c, @sub_dim).to_f64
-            min_d2[i] = d2 if d2 < min_d2[i]
-            total_d2 += min_d2[i]
-          end
+          prev_c = cptr + (ci - 1).to_i64 * sd
+          total_d2 = update_min_d2_kmeanspp(sv_ptr, prev_c, md2_ptr, n, sd)
 
           chosen = if total_d2 <= 0.0
                      ci % n
@@ -281,7 +814,7 @@ module VectorDistance
                      acc = 0.0
                      pick = n - 1
                      n.times do |i|
-                       acc += min_d2[i]
+                       acc += md2_ptr[i].to_f64
                        if acc >= r
                          pick = i
                          break
@@ -289,43 +822,77 @@ module VectorDistance
                      end
                      pick
                    end
-          (cptr + ci.to_i64 * @sub_dim).copy_from(sv_ptr + chosen.to_i64 * @sub_dim, @sub_dim)
+          (cptr + ci.to_i64 * sd).copy_from(sv_ptr + chosen.to_i64 * sd, sd)
         end
 
         # Lloyd's iterations for subspace `sub`
         assign.fill(0)
         @max_iters.times do
           changed = false
-          sums.fill(0.0)
+          sums.fill(0.0_f32)
           counts.fill(0)
 
-          n.times do |i|
-            vptr = sv_ptr + i.to_i64 * @sub_dim
-            best_c = 0
-            best_d = Float64::INFINITY
-            k.times do |c|
-              d = VectorDistance.l2_squared_f32_ptr(vptr, cptr + c.to_i64 * @sub_dim, @sub_dim).to_f64
-              if d < best_d
-                best_d = d
-                best_c = c
+          i = 0
+          {% if flag?(:aarch64) %}
+            if sd == 4 && k >= 4
+              limit2 = n & ~1
+              while i < limit2
+                v0 = sv_ptr + i.to_i64 * 4
+                v1 = v0 + 4
+                c0, c1 = find_nearest_centroid_sd4_x2(v0, v1, cptr, k)
+                if assign_ptr[i] != c0
+                  assign_ptr[i] = c0
+                  changed = true
+                end
+                counts_ptr[c0] += 1
+                sb0 = c0 * 4
+                sums_ptr[sb0] += v0[0]
+                sums_ptr[sb0 + 1] += v0[1]
+                sums_ptr[sb0 + 2] += v0[2]
+                sums_ptr[sb0 + 3] += v0[3]
+
+                if assign_ptr[i + 1] != c1
+                  assign_ptr[i + 1] = c1
+                  changed = true
+                end
+                counts_ptr[c1] += 1
+                sb1 = c1 * 4
+                sums_ptr[sb1] += v1[0]
+                sums_ptr[sb1 + 1] += v1[1]
+                sums_ptr[sb1 + 2] += v1[2]
+                sums_ptr[sb1 + 3] += v1[3]
+                i += 2
               end
             end
-            if assign[i] != best_c
-              assign[i] = best_c
+          {% end %}
+          while i < n
+            vptr = sv_ptr + i.to_i64 * sd
+            best_c = find_nearest_centroid_ptr(vptr, cptr, k, sd)
+            if assign_ptr[i] != best_c
+              assign_ptr[i] = best_c
               changed = true
             end
-            counts[best_c] += 1
-            sbase = best_c * @sub_dim
-            @sub_dim.times { |d| sums[sbase + d] += vptr[d].to_f64 }
+            counts_ptr[best_c] += 1
+            sbase = best_c * sd
+            d_idx = 0
+            while d_idx < sd
+              sums_ptr[sbase + d_idx] += vptr[d_idx]
+              d_idx += 1
+            end
+            i += 1
           end
 
           k.times do |c|
-            cnt = counts[c]
+            cnt = counts_ptr[c]
             next if cnt == 0
-            inv = 1.0 / cnt.to_f64
-            cbase = cptr + c.to_i64 * @sub_dim
-            sbase = c * @sub_dim
-            @sub_dim.times { |d| cbase[d] = (sums[sbase + d] * inv).to_f32 }
+            inv = 1.0_f32 / cnt.to_f32
+            cbase = cptr + c.to_i64 * sd
+            sbase = c * sd
+            d_idx = 0
+            while d_idx < sd
+              cbase[d_idx] = sums_ptr[sbase + d_idx] * inv
+              d_idx += 1
+            end
           end
 
           break unless changed
@@ -333,6 +900,292 @@ module VectorDistance
       end
 
       @trained = true
+    end
+
+    # Updates `min_d2[i] = min(min_d2[i], l2_sq(sv[i], prev_c))` and returns `sum(min_d2)`.
+    @[AlwaysInline]
+    private def update_min_d2_kmeanspp(
+      sv_ptr : Pointer(Float32),
+      prev_c : Pointer(Float32),
+      md2_ptr : Pointer(Float32),
+      n : Int32,
+      sd : Int32,
+    ) : Float64
+      i = 0
+      total_f32 = 0.0_f32
+      {% if flag?(:aarch64) %}
+        if sd == 4 && n >= 4
+          limit4 = n & ~3
+          iters = (limit4 >> 2).to_u64
+          asm(
+            "ldr q16, [$1]\n" \
+            "movi v0.4s, #0\n" \
+            "mov x9, $2\n" \
+            "mov x10, $3\n" \
+            "mov x11, $4\n" \
+            "1:\n" \
+            "ldp q17, q18, [x9], #32\n" \
+            "ldp q19, q20, [x9], #32\n" \
+            "ldr q21, [x10]\n" \
+            "subs x11, x11, #1\n" \
+            "fsub v17.4s, v17.4s, v16.4s\n" \
+            "fsub v18.4s, v18.4s, v16.4s\n" \
+            "fsub v19.4s, v19.4s, v16.4s\n" \
+            "fsub v20.4s, v20.4s, v16.4s\n" \
+            "fmul v17.4s, v17.4s, v17.4s\n" \
+            "fmul v18.4s, v18.4s, v18.4s\n" \
+            "fmul v19.4s, v19.4s, v19.4s\n" \
+            "fmul v20.4s, v20.4s, v20.4s\n" \
+            "faddp v17.4s, v17.4s, v18.4s\n" \
+            "faddp v19.4s, v19.4s, v20.4s\n" \
+            "faddp v17.4s, v17.4s, v19.4s\n" \
+            "fmin v21.4s, v21.4s, v17.4s\n" \
+            "str q21, [x10], #16\n" \
+            "fadd v0.4s, v0.4s, v21.4s\n" \
+            "b.ne 1b\n" \
+            "faddp v0.4s, v0.4s, v0.4s\n" \
+            "faddp ${0:s}, v0.2s\n"
+                  : "=&w"(total_f32)
+                  : "r"(prev_c), "r"(sv_ptr), "r"(md2_ptr), "r"(iters)
+                  : "x9", "x10", "x11",
+                    "v0", "v16", "v17", "v18", "v19", "v20", "v21", "cc", "memory"
+          )
+          i = limit4
+        end
+      {% end %}
+      total = total_f32.to_f64
+      while i < n
+        d2 = VectorDistance.l2_squared_f32_ptr(sv_ptr + i.to_i64 * sd, prev_c, sd)
+        md2_ptr[i] = d2 if d2 < md2_ptr[i]
+        total += md2_ptr[i].to_f64
+        i += 1
+      end
+      total
+    end
+
+    # Batched 2-vector branchless NEON argmin for `sd == 4` (loads centroids once per 2 vectors).
+    @[AlwaysInline]
+    private def find_nearest_centroid_sd4_x2(
+      v0_ptr : Pointer(Float32),
+      v1_ptr : Pointer(Float32),
+      cptr : Pointer(Float32),
+      k : Int32,
+    ) : {Int32, Int32}
+      {% if flag?(:aarch64) %}
+        limit4 = k & ~3
+        iters = (limit4 >> 2).to_u64
+        a_d0 = 0.0_f32; a_d1 = 0.0_f32; a_d2 = 0.0_f32; a_d3 = 0.0_f32
+        b_d0 = 0.0_f32; b_d1 = 0.0_f32; b_d2 = 0.0_f32; b_d3 = 0.0_f32
+        a_i0 = 0; a_i1 = 0; a_i2 = 0; a_i3 = 0
+        b_i0 = 0; b_i1 = 0; b_i2 = 0; b_i3 = 0
+        # Store reduced 4-lane outputs on tiny stack buffers to avoid register pressure
+        out_ad = uninitialized StaticArray(Float32, 4)
+        out_ai = uninitialized StaticArray(Int32, 4)
+        out_bd = uninitialized StaticArray(Float32, 4)
+        out_bi = uninitialized StaticArray(Int32, 4)
+        asm(
+          "ldr q6, [$0]\n" \
+          "ldr q7, [$1]\n" \
+          "movz w12, #0x7f80, lsl #16\n" \
+          "dup v0.4s, w12\n" \
+          "dup v4.4s, w12\n" \
+          "movi v1.4s, #0\n" \
+          "movi v5.4s, #0\n" \
+          "mov w12, #0\n" \
+          "ins v2.s[0], w12\n" \
+          "mov w12, #1\n" \
+          "ins v2.s[1], w12\n" \
+          "mov w12, #2\n" \
+          "ins v2.s[2], w12\n" \
+          "mov w12, #3\n" \
+          "ins v2.s[3], w12\n" \
+          "movi v3.4s, #4\n" \
+          "mov x9, $2\n" \
+          "mov x10, $3\n" \
+          "1:\n" \
+          "ldp q16, q17, [x9], #32\n" \
+          "ldp q18, q19, [x9], #32\n" \
+          "subs x10, x10, #1\n" \
+          "fsub v20.4s, v6.4s, v16.4s\n" \
+          "fsub v21.4s, v6.4s, v17.4s\n" \
+          "fsub v22.4s, v6.4s, v18.4s\n" \
+          "fsub v23.4s, v6.4s, v19.4s\n" \
+          "fmul v20.4s, v20.4s, v20.4s\n" \
+          "fmul v21.4s, v21.4s, v21.4s\n" \
+          "fmul v22.4s, v22.4s, v22.4s\n" \
+          "fmul v23.4s, v23.4s, v23.4s\n" \
+          "faddp v20.4s, v20.4s, v21.4s\n" \
+          "faddp v22.4s, v22.4s, v23.4s\n" \
+          "faddp v20.4s, v20.4s, v22.4s\n" \
+          "fcmgt v24.4s, v0.4s, v20.4s\n" \
+          "bit v0.16b, v20.16b, v24.16b\n" \
+          "bit v1.16b, v2.16b, v24.16b\n" \
+          "fsub v16.4s, v7.4s, v16.4s\n" \
+          "fsub v17.4s, v7.4s, v17.4s\n" \
+          "fsub v18.4s, v7.4s, v18.4s\n" \
+          "fsub v19.4s, v7.4s, v19.4s\n" \
+          "fmul v16.4s, v16.4s, v16.4s\n" \
+          "fmul v17.4s, v17.4s, v17.4s\n" \
+          "fmul v18.4s, v18.4s, v18.4s\n" \
+          "fmul v19.4s, v19.4s, v19.4s\n" \
+          "faddp v16.4s, v16.4s, v17.4s\n" \
+          "faddp v18.4s, v18.4s, v19.4s\n" \
+          "faddp v16.4s, v16.4s, v18.4s\n" \
+          "fcmgt v25.4s, v4.4s, v16.4s\n" \
+          "bit v4.16b, v16.16b, v25.16b\n" \
+          "bit v5.16b, v2.16b, v25.16b\n" \
+          "add v2.4s, v2.4s, v3.4s\n" \
+          "b.ne 1b\n" \
+          "str q0, [$4]\n" \
+          "str q1, [$5]\n" \
+          "str q4, [$6]\n" \
+          "str q5, [$7]\n"
+                :
+: "r"(v0_ptr), "r"(v1_ptr), "r"(cptr), "r"(iters),
+  "r"(out_ad.to_unsafe), "r"(out_ai.to_unsafe),
+  "r"(out_bd.to_unsafe), "r"(out_bi.to_unsafe)
+                : "x9", "x10", "x12",
+                  "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+                  "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25",
+                  "cc", "memory"
+        )
+
+        best_d0 = out_ad[0]; best_c0 = out_ai[0]
+        if out_ad[1] < best_d0 || (out_ad[1] == best_d0 && out_ai[1] < best_c0)
+          best_d0 = out_ad[1]; best_c0 = out_ai[1]
+        end
+        if out_ad[2] < best_d0 || (out_ad[2] == best_d0 && out_ai[2] < best_c0)
+          best_d0 = out_ad[2]; best_c0 = out_ai[2]
+        end
+        if out_ad[3] < best_d0 || (out_ad[3] == best_d0 && out_ai[3] < best_c0)
+          best_d0 = out_ad[3]; best_c0 = out_ai[3]
+        end
+
+        best_d1 = out_bd[0]; best_c1 = out_bi[0]
+        if out_bd[1] < best_d1 || (out_bd[1] == best_d1 && out_bi[1] < best_c1)
+          best_d1 = out_bd[1]; best_c1 = out_bi[1]
+        end
+        if out_bd[2] < best_d1 || (out_bd[2] == best_d1 && out_bi[2] < best_c1)
+          best_d1 = out_bd[2]; best_c1 = out_bi[2]
+        end
+        if out_bd[3] < best_d1 || (out_bd[3] == best_d1 && out_bi[3] < best_c1)
+          best_d1 = out_bd[3]; best_c1 = out_bi[3]
+        end
+
+        c = limit4
+        while c < k
+          cp = cptr + c.to_i64 * 4
+          d0 = VectorDistance.l2_squared_f32_ptr(v0_ptr, cp, 4)
+          if d0 < best_d0
+            best_d0 = d0; best_c0 = c
+          end
+          d1 = VectorDistance.l2_squared_f32_ptr(v1_ptr, cp, 4)
+          if d1 < best_d1
+            best_d1 = d1; best_c1 = c
+          end
+          c += 1
+        end
+        {best_c0, best_c1}
+      {% else %}
+        {find_nearest_centroid_ptr(v0_ptr, cptr, k, 4), find_nearest_centroid_ptr(v1_ptr, cptr, k, 4)}
+      {% end %}
+    end
+
+    # Fast nearest centroid lookup specialized for `sd == 4` (branchless NEON argmin) and general `sd`.
+    @[AlwaysInline]
+    private def find_nearest_centroid_ptr(vptr : Pointer(Float32), cptr : Pointer(Float32), k : Int32, sd : Int32) : Int32
+      best_c = 0
+      best_d = Float32::INFINITY
+      c = 0
+      {% if flag?(:aarch64) %}
+        if sd == 4 && k >= 4
+          limit4 = k & ~3
+          iters = (limit4 >> 2).to_u64
+          d0 = 0.0_f32
+          d1 = 0.0_f32
+          d2 = 0.0_f32
+          d3 = 0.0_f32
+          i0 = 0
+          i1 = 0
+          i2 = 0
+          i3 = 0
+          asm(
+            "ldr q16, [$8]\n" \
+            "movz w12, #0x7f80, lsl #16\n" \
+            "dup v0.4s, w12\n" \
+            "movi v1.4s, #0\n" \
+            "mov w12, #0\n" \
+            "ins v2.s[0], w12\n" \
+            "mov w12, #1\n" \
+            "ins v2.s[1], w12\n" \
+            "mov w12, #2\n" \
+            "ins v2.s[2], w12\n" \
+            "mov w12, #3\n" \
+            "ins v2.s[3], w12\n" \
+            "movi v3.4s, #4\n" \
+            "mov x9, $9\n" \
+            "mov x10, $10\n" \
+            "1:\n" \
+            "ldp q17, q18, [x9], #32\n" \
+            "ldp q19, q20, [x9], #32\n" \
+            "subs x10, x10, #1\n" \
+            "fsub v17.4s, v16.4s, v17.4s\n" \
+            "fsub v18.4s, v16.4s, v18.4s\n" \
+            "fsub v19.4s, v16.4s, v19.4s\n" \
+            "fsub v20.4s, v16.4s, v20.4s\n" \
+            "fmul v17.4s, v17.4s, v17.4s\n" \
+            "fmul v18.4s, v18.4s, v18.4s\n" \
+            "fmul v19.4s, v19.4s, v19.4s\n" \
+            "fmul v20.4s, v20.4s, v20.4s\n" \
+            "faddp v17.4s, v17.4s, v18.4s\n" \
+            "faddp v19.4s, v19.4s, v20.4s\n" \
+            "faddp v17.4s, v17.4s, v19.4s\n" \
+            "fcmgt v21.4s, v0.4s, v17.4s\n" \
+            "bit v0.16b, v17.16b, v21.16b\n" \
+            "bit v1.16b, v2.16b, v21.16b\n" \
+            "add v2.4s, v2.4s, v3.4s\n" \
+            "b.ne 1b\n" \
+            "mov ${0:s}, v0.s[0]\n" \
+            "mov ${1:s}, v0.s[1]\n" \
+            "mov ${2:s}, v0.s[2]\n" \
+            "mov ${3:s}, v0.s[3]\n" \
+            "umov ${4:w}, v1.s[0]\n" \
+            "umov ${5:w}, v1.s[1]\n" \
+            "umov ${6:w}, v1.s[2]\n" \
+            "umov ${7:w}, v1.s[3]\n"
+                  : "=&w"(d0), "=&w"(d1), "=&w"(d2), "=&w"(d3),
+                    "=&r"(i0), "=&r"(i1), "=&r"(i2), "=&r"(i3)
+                  : "r"(vptr), "r"(cptr), "r"(iters)
+                  : "x9", "x10", "x12",
+                    "v0", "v1", "v2", "v3", "v16", "v17", "v18", "v19", "v20", "v21",
+                    "cc", "memory"
+          )
+          best_d = d0
+          best_c = i0
+          if d1 < best_d || (d1 == best_d && i1 < best_c)
+            best_d = d1
+            best_c = i1
+          end
+          if d2 < best_d || (d2 == best_d && i2 < best_c)
+            best_d = d2
+            best_c = i2
+          end
+          if d3 < best_d || (d3 == best_d && i3 < best_c)
+            best_d = d3
+            best_c = i3
+          end
+          c = limit4
+        end
+      {% end %}
+      while c < k
+        d = VectorDistance.l2_squared_f32_ptr(vptr, cptr + c.to_i64 * sd, sd)
+        if d < best_d
+          best_d = d
+          best_c = c
+        end
+        c += 1
+      end
+      best_c
     end
 
     # Encodes `vec` into an `m`-byte PQ code.
@@ -354,18 +1207,7 @@ module VectorDistance
       while sub < @m
         vptr = src + sub * sd
         cbase = cb_ptr + (sub.to_i64 * k * sd)
-        best_c = 0
-        best_d = Float32::INFINITY
-        c = 0
-        while c < k
-          d = VectorDistance.l2_squared_f32_ptr(vptr, cbase + c.to_i64 * sd, sd)
-          if d < best_d
-            best_d = d
-            best_c = c
-          end
-          c += 1
-        end
-        dst[sub] = best_c.to_u8
+        dst[sub] = find_nearest_centroid_ptr(vptr, cbase, k, sd).to_u8
         sub += 1
       end
     end
@@ -404,6 +1246,41 @@ module VectorDistance
         cbase = cb_ptr + (sub.to_i64 * k * sd)
         tbase = table + (sub.to_i64 * k)
         c = 0
+        {% if flag?(:aarch64) %}
+          if sd == 4
+            limit4 = k & ~3
+            if limit4 > 0
+              iters = (limit4 >> 2).to_u64
+              asm(
+                "ldr q16, [$0]\n" \
+                "mov x9, $1\n" \
+                "mov x10, $2\n" \
+                "mov x11, $3\n" \
+                "1:\n" \
+                "ldp q17, q18, [x9], #32\n" \
+                "ldp q19, q20, [x9], #32\n" \
+                "subs x11, x11, #1\n" \
+                "fsub v17.4s, v16.4s, v17.4s\n" \
+                "fsub v18.4s, v16.4s, v18.4s\n" \
+                "fsub v19.4s, v16.4s, v19.4s\n" \
+                "fsub v20.4s, v16.4s, v20.4s\n" \
+                "fmul v17.4s, v17.4s, v17.4s\n" \
+                "fmul v18.4s, v18.4s, v18.4s\n" \
+                "fmul v19.4s, v19.4s, v19.4s\n" \
+                "fmul v20.4s, v20.4s, v20.4s\n" \
+                "faddp v17.4s, v17.4s, v18.4s\n" \
+                "faddp v19.4s, v19.4s, v20.4s\n" \
+                "faddp v17.4s, v17.4s, v19.4s\n" \
+                "str q17, [x10], #16\n" \
+                "b.ne 1b\n"
+                      :
+: "r"(qsub), "r"(cbase), "r"(tbase), "r"(iters)
+                      : "x9", "x10", "x11", "v16", "v17", "v18", "v19", "v20", "cc", "memory"
+              )
+              c = limit4
+            end
+          end
+        {% end %}
         while c < k
           tbase[c] = VectorDistance.l2_squared_f32_ptr(qsub, cbase + c.to_i64 * sd, sd)
           c += 1
@@ -432,6 +1309,37 @@ module VectorDistance
         cbase = cb_ptr + (sub.to_i64 * k * sd)
         tbase = table + (sub.to_i64 * k)
         c = 0
+        {% if flag?(:aarch64) %}
+          if sd == 4
+            limit4 = k & ~3
+            if limit4 > 0
+              iters = (limit4 >> 2).to_u64
+              asm(
+                "ldr q16, [$0]\n" \
+                "mov x9, $1\n" \
+                "mov x10, $2\n" \
+                "mov x11, $3\n" \
+                "1:\n" \
+                "ldp q17, q18, [x9], #32\n" \
+                "ldp q19, q20, [x9], #32\n" \
+                "subs x11, x11, #1\n" \
+                "fmul v17.4s, v16.4s, v17.4s\n" \
+                "fmul v18.4s, v16.4s, v18.4s\n" \
+                "fmul v19.4s, v16.4s, v19.4s\n" \
+                "fmul v20.4s, v16.4s, v20.4s\n" \
+                "faddp v17.4s, v17.4s, v18.4s\n" \
+                "faddp v19.4s, v19.4s, v20.4s\n" \
+                "faddp v17.4s, v17.4s, v19.4s\n" \
+                "str q17, [x10], #16\n" \
+                "b.ne 1b\n"
+                      :
+: "r"(qsub), "r"(cbase), "r"(tbase), "r"(iters)
+                      : "x9", "x10", "x11", "v16", "v17", "v18", "v19", "v20", "cc", "memory"
+              )
+              c = limit4
+            end
+          end
+        {% end %}
         while c < k
           tbase[c] = VectorDistance.dot_product_f32_ptr(qsub, cbase + c.to_i64 * sd, sd)
           c += 1
@@ -477,17 +1385,96 @@ module VectorDistance
     end
 
     # Asymmetric Distance Computation (ADC): sums precomputed subspace lookup entries
-    # for an `m`-byte PQ `code` in O(m) operations.
+    # for an `m`-byte PQ `code` in O(m) operations (8x-unrolled, zero bounds checks).
     @[AlwaysInline]
     def adc_distance(table : Pointer(Float32), code : Pointer(UInt8)) : Float64
       k = @actual_ksub
-      sum = 0.0
+      m = @m
+      s0 = 0.0_f32
+      s1 = 0.0_f32
+      s2 = 0.0_f32
+      s3 = 0.0_f32
       sub = 0
-      while sub < @m
-        sum += table[sub * k + code[sub].to_i32].to_f64
+      limit8 = m & ~7
+      t0 = table
+      k2 = k << 1
+      k3 = k + k2
+      k4 = k << 2
+      while sub < limit8
+        s0 += t0[code[sub].to_i32]
+        s1 += (t0 + k)[code[sub + 1].to_i32]
+        s2 += (t0 + k2)[code[sub + 2].to_i32]
+        s3 += (t0 + k3)[code[sub + 3].to_i32]
+        t0 += k4
+        s0 += t0[code[sub + 4].to_i32]
+        s1 += (t0 + k)[code[sub + 5].to_i32]
+        s2 += (t0 + k2)[code[sub + 6].to_i32]
+        s3 += (t0 + k3)[code[sub + 7].to_i32]
+        t0 += k4
+        sub += 8
+      end
+      limit4 = m & ~3
+      if sub < limit4
+        s0 += t0[code[sub].to_i32]
+        s1 += (t0 + k)[code[sub + 1].to_i32]
+        s2 += (t0 + k2)[code[sub + 2].to_i32]
+        s3 += (t0 + k3)[code[sub + 3].to_i32]
+        t0 += k4
+        sub += 4
+      end
+      sum = (s0 + s1) + (s2 + s3)
+      while sub < m
+        sum += t0[code[sub].to_i32]
+        t0 += k
         sub += 1
       end
-      sum
+      sum.to_f64
+    end
+
+    # Batched 4-way ADC evaluation for 4 PQ codes sharing the same distance table (4x unrolled).
+    @[AlwaysInline]
+    def adc_distance_f32_x4(
+      table : Pointer(Float32),
+      c0 : Pointer(UInt8),
+      c1 : Pointer(UInt8),
+      c2 : Pointer(UInt8),
+      c3 : Pointer(UInt8),
+    ) : {Float32, Float32, Float32, Float32}
+      k = @actual_ksub
+      m = @m
+      a0 = 0.0_f32; a1 = 0.0_f32; a2 = 0.0_f32; a3 = 0.0_f32
+      b0 = 0.0_f32; b1 = 0.0_f32; b2 = 0.0_f32; b3 = 0.0_f32
+      sub = 0
+      limit4 = m & ~3
+      t0 = table
+      k2 = k << 1
+      k3 = k + k2
+      k4 = k << 2
+      while sub < limit4
+        a0 += t0[c0[sub].to_i32] + (t0 + k2)[c0[sub + 2].to_i32]
+        a1 += t0[c1[sub].to_i32] + (t0 + k2)[c1[sub + 2].to_i32]
+        a2 += t0[c2[sub].to_i32] + (t0 + k2)[c2[sub + 2].to_i32]
+        a3 += t0[c3[sub].to_i32] + (t0 + k2)[c3[sub + 2].to_i32]
+        b0 += (t0 + k)[c0[sub + 1].to_i32] + (t0 + k3)[c0[sub + 3].to_i32]
+        b1 += (t0 + k)[c1[sub + 1].to_i32] + (t0 + k3)[c1[sub + 3].to_i32]
+        b2 += (t0 + k)[c2[sub + 1].to_i32] + (t0 + k3)[c2[sub + 3].to_i32]
+        b3 += (t0 + k)[c3[sub + 1].to_i32] + (t0 + k3)[c3[sub + 3].to_i32]
+        t0 += k4
+        sub += 4
+      end
+      r0 = a0 + b0
+      r1 = a1 + b1
+      r2 = a2 + b2
+      r3 = a3 + b3
+      while sub < m
+        r0 += t0[c0[sub].to_i32]
+        r1 += t0[c1[sub].to_i32]
+        r2 += t0[c2[sub].to_i32]
+        r3 += t0[c3[sub].to_i32]
+        t0 += k
+        sub += 1
+      end
+      {r0, r1, r2, r3}
     end
 
     def adc_distance(table : Array(Float32) | Slice(Float32), code : Bytes) : Float64
