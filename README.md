@@ -22,7 +22,7 @@ Add this to your application's `shard.yml`:
 dependencies:
   vector-distance:
     github: algo-cr/vector-distance
-    branch: main
+    version: ~> 1.0.0
 ```
 
 Then run `shards install`.
