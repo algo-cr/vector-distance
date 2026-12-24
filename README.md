@@ -6,13 +6,13 @@ Zero-dependency, pure-Crystal vector distance/similarity kernels and quantizatio
 
 - **Distance & Similarity Kernels (`VectorDistance`)**
   - Metrics (`VectorDistance::Metric`): `Cosine`, `L2`, `DotProduct` (`InnerProduct`), `L1` (`Manhattan`), `Hamming`, `Chebyshev`
-  - Unrolled SIMD-friendly `Float32` / `Float64` slice, array, and raw pointer kernels
-  - AArch64 NEON FMA acceleration for single-pass `Float32` cosine distance with `Float64` accumulation
+  - Unrolled SIMD-friendly `Float32` / `Float64` (and mixed-precision) slice, array, and raw pointer kernels, including 4-way batched pointer kernels (`dot_product_f32_ptr_x4`, `l2_squared_f32_ptr_x4`)
+  - Full AArch64 NEON SIMD acceleration (with portable unrolled fallbacks) across cosine distance (single-pass `Float32` with `Float64` accumulation), dot product, L2 / squared L2, L1, Hamming, Chebyshev, L2 norm, `validate_finite!`, SQ8 asymmetric and quantized dot-product kernels (`Float32`/`Int16`/`Int8` × `Int8`), and PQ training, encoding, and L2/dot ADC table construction (`sub_dim == 4`)
   - Finiteness validation (`validate_finite!`), L2 normalization (`norm`, `normalize`), and bracket-vector parsing (`parse_vector_f32`, `parse_vector_f64`)
 - **Quantization Primitives**
   - 1-bit Binary Quantization (`quantize_binary`, `binary_hamming_distance`, `binary_cosine_distance`)
-  - 8-bit Per-Dimension Affine Scalar Quantization (`ScalarQuantizer` — SQ8, 4x compression, asymmetric L2 & dot product)
-  - Product Quantization (`ProductQuantizer` — k-means++ training, subspace codebooks, L2/Dot/L1 ADC lookup tables)
+  - 8-bit Per-Dimension Affine Scalar Quantization (`ScalarQuantizer` — SQ8, 4x compression, asymmetric L2 & dot product, plus SIMD quantized dot-product kernels)
+  - Product Quantization (`ProductQuantizer` — k-means++ training, subspace codebooks, L2/Dot/L1 ADC lookup tables, single and 4-way batched ADC evaluation)
 
 ## Installation
 
@@ -24,6 +24,8 @@ dependencies:
     github: algo-cr/vector-distance
     branch: main
 ```
+
+Then run `shards install`.
 
 ## Usage
 
@@ -51,9 +53,14 @@ code = sq.encode(a)
 sq.asymmetric_l2_squared(b, code)
 
 # Product quantization (PQ) with ADC
-pq = VectorDistance::ProductQuantizer.new(m: 8, ksub: 256)
+vectors = Array(Array(Float32)).new(64) do |i|
+  Array(Float32).new(32) { |d| Math.sin((i + 1) * (d + 1) * 0.1).to_f32 }
+end
+query = vectors[0]
+
+pq = VectorDistance::ProductQuantizer.new(m: 8, ksub: 16)
 pq.train(vectors)
-pq_code = pq.encode(vectors[0])
+pq_code = pq.encode(vectors[1])
 table = pq.build_l2_table(query)
 pq.adc_distance(table, pq_code)
 ```

@@ -5,6 +5,18 @@ module VectorDistance
   # Fast SIMD-accelerated Float32 pointer kernels (AArch64 NEON FMA + portable fallback)
   # ------------------------------------------------------------------
 
+  # Computes the `Float32`-accumulating inner (dot) product `sum(pa[i] * pb[i])`
+  # over `n` contiguous elements starting at `pa` and `pb`.
+  #
+  # Accelerated with AArch64 NEON FMA (16 floats/iter + 4-float tail) with an
+  # 8x-unrolled portable fallback. Performs no bounds checks; callers must ensure
+  # `pa` and `pb` each reference at least `n` valid `Float32` values.
+  #
+  # ```
+  # a = [1.0_f32, 2.0_f32, 3.0_f32]
+  # b = [4.0_f32, 5.0_f32, 6.0_f32]
+  # VectorDistance.dot_product_f32_ptr(a.to_unsafe, b.to_unsafe, 3) # => 32.0_f32
+  # ```
   @[AlwaysInline]
   def self.dot_product_f32_ptr(pa : Pointer(Float32), pb : Pointer(Float32), n : Int32) : Float32
     i = 0
@@ -102,7 +114,10 @@ module VectorDistance
     sum
   end
 
-  # Computes squared L2 norm `sum(pa[i]^2)` with single-stream NEON loads.
+  # Computes the `Float32`-accumulating squared L2 norm `sum(pa[i]^2)` over `n`
+  # contiguous elements with single-stream AArch64 NEON FMA loads.
+  #
+  # Performs no bounds checks; `pa` must reference at least `n` valid `Float32` values.
   @[AlwaysInline]
   def self.norm_sq_f32_ptr(pa : Pointer(Float32), n : Int32) : Float32
     i = 0
@@ -171,8 +186,12 @@ module VectorDistance
     {% end %}
   end
 
-  # Batched 4-way dot product: computes `{dot(q, b0), dot(q, b1), dot(q, b2), dot(q, b3)}`
-  # while loading `q` only once per 8 floats (4x memory-level parallelism).
+  # Batched 4-way `Float32` dot product: computes
+  # `{dot(q, b0), dot(q, b1), dot(q, b2), dot(q, b3)}` over `n` elements while
+  # loading `q` only once per 8 floats on AArch64 NEON (4x memory-level parallelism).
+  #
+  # Performs no bounds checks; each pointer must reference at least `n` valid
+  # `Float32` values.
   @[AlwaysInline]
   def self.dot_product_f32_ptr_x4(
     q : Pointer(Float32),
@@ -262,6 +281,12 @@ module VectorDistance
     {% end %}
   end
 
+  # Computes the `Float32`-accumulating squared Euclidean (L2) distance
+  # `sum((pa[i] - pb[i])^2)` over `n` contiguous elements.
+  #
+  # Accelerated with AArch64 NEON FMA (16 floats/iter + 4-float tail) with an
+  # 8x-unrolled portable fallback. Performs no bounds checks; `pa` and `pb` must
+  # each reference at least `n` valid `Float32` values.
   @[AlwaysInline]
   def self.l2_squared_f32_ptr(pa : Pointer(Float32), pb : Pointer(Float32), n : Int32) : Float32
     i = 0
@@ -373,8 +398,12 @@ module VectorDistance
     sum
   end
 
-  # Batched 4-way squared L2 distance: computes `{l2_sq(q, b0), ..., l2_sq(q, b3)}`
-  # while loading `q` only once per 8 floats.
+  # Batched 4-way `Float32` squared L2 distance: computes
+  # `{l2_sq(q, b0), l2_sq(q, b1), l2_sq(q, b2), l2_sq(q, b3)}` over `n` elements
+  # while loading `q` only once per 8 floats on AArch64 NEON.
+  #
+  # Performs no bounds checks; each pointer must reference at least `n` valid
+  # `Float32` values.
   @[AlwaysInline]
   def self.l2_squared_f32_ptr_x4(
     q : Pointer(Float32),
@@ -476,6 +505,12 @@ module VectorDistance
     {% end %}
   end
 
+  # Computes the `Float32`-accumulating Manhattan (L1) distance
+  # `sum(|pa[i] - pb[i]|)` over `n` contiguous elements.
+  #
+  # Accelerated with AArch64 NEON `fabd` (16 floats/iter + 4-float tail) with an
+  # 8x-unrolled portable fallback. Performs no bounds checks; `pa` and `pb` must
+  # each reference at least `n` valid `Float32` values.
   @[AlwaysInline]
   def self.l1_distance_f32_ptr(pa : Pointer(Float32), pb : Pointer(Float32), n : Int32) : Float32
     i = 0
@@ -578,6 +613,12 @@ module VectorDistance
     sum
   end
 
+  # Computes the coordinate-wise Hamming distance (number of indices where
+  # `pa[i] != pb[i]`) over `n` contiguous `Float32` elements.
+  #
+  # Accelerated with AArch64 NEON `fcmeq` (16 floats/iter) with an 8x-unrolled
+  # portable fallback. Performs no bounds checks; `pa` and `pb` must each
+  # reference at least `n` valid `Float32` values.
   @[AlwaysInline]
   def self.hamming_distance_f32_ptr(pa : Pointer(Float32), pb : Pointer(Float32), n : Int32) : Float32
     i = 0
@@ -653,6 +694,12 @@ module VectorDistance
     cnt.to_f32
   end
 
+  # Computes the Chebyshev (L-infinity) distance `max_i |pa[i] - pb[i]|` over `n`
+  # contiguous `Float32` elements. Returns `0.0_f32` when `n == 0`.
+  #
+  # Accelerated with AArch64 NEON `fabd` + `fmaxnm` (16 floats/iter) with a
+  # 4x-unrolled portable fallback. Performs no bounds checks; `pa` and `pb` must
+  # each reference at least `n` valid `Float32` values.
   @[AlwaysInline]
   def self.chebyshev_distance_f32_ptr(pa : Pointer(Float32), pb : Pointer(Float32), n : Int32) : Float32
     return 0.0_f32 if n == 0
@@ -729,6 +776,10 @@ module VectorDistance
     best
   end
 
+  # Computes the L2 (Euclidean) norm `sqrt(sum(pa[i]^2))` of `n` contiguous
+  # `Float32` elements using `norm_sq_f32_ptr`.
+  #
+  # Performs no bounds checks; `pa` must reference at least `n` valid `Float32` values.
   @[AlwaysInline]
   def self.norm_f32_ptr(pa : Pointer(Float32), n : Int32) : Float64
     Math.sqrt(norm_sq_f32_ptr(pa, n).to_f64)
@@ -738,7 +789,16 @@ module VectorDistance
   # Fast SIMD-accelerated Float64-accumulating similarity kernels
   # ------------------------------------------------------------------
 
-  # Computes the inner (dot) product of two equal-length `Float32` slices.
+  # Computes the `Float64`-accumulating inner (dot) product `sum(a[i] * b[i])`
+  # of two equal-length `Float32` slices (AArch64 NEON FMA accelerated).
+  #
+  # Returns `0.0` for empty slices. Raises `ArgumentError` on dimension mismatch.
+  #
+  # ```
+  # a = [1.0_f32, 2.0_f32, 3.0_f32]
+  # b = [4.0_f32, 5.0_f32, 6.0_f32]
+  # VectorDistance.dot_product(a, b) # => 32.0
+  # ```
   def self.dot_product(a : Slice(Float32), b : Slice(Float32)) : Float64
     n = check_same_dims(a.size, b.size)
     return 0.0 if n == 0
@@ -815,7 +875,10 @@ module VectorDistance
     sum
   end
 
-  # Computes the inner (dot) product of two equal-length `Float64` slices.
+  # Computes the inner (dot) product `sum(a[i] * b[i])` of two equal-length
+  # `Float64` slices (AArch64 NEON FMA accelerated).
+  #
+  # Returns `0.0` for empty slices. Raises `ArgumentError` on dimension mismatch.
   def self.dot_product(a : Slice(Float64), b : Slice(Float64)) : Float64
     n = check_same_dims(a.size, b.size)
     return 0.0 if n == 0
@@ -885,7 +948,8 @@ module VectorDistance
     sum
   end
 
-  # Computes the inner (dot) product of mixed `Float32` / `Float64` slices.
+  # Computes the inner (dot) product of a `Float32` slice and a `Float64` slice
+  # in `Float64` precision. Raises `ArgumentError` on dimension mismatch.
   def self.dot_product(a : Slice(Float32), b : Slice(Float64)) : Float64
     n = check_same_dims(a.size, b.size)
     return 0.0 if n == 0
@@ -915,6 +979,8 @@ module VectorDistance
     sum
   end
 
+  # Computes the inner (dot) product of a `Float64` slice and a `Float32` slice
+  # in `Float64` precision. Raises `ArgumentError` on dimension mismatch.
   def self.dot_product(a : Slice(Float64), b : Slice(Float32)) : Float64
     dot_product(b, a)
   end
@@ -929,10 +995,14 @@ module VectorDistance
     Slice.new(a.to_unsafe, a.size)
   end
 
+  # Computes the `Float64`-accumulating inner (dot) product of two equal-length
+  # `Array(Float32)` vectors. Raises `ArgumentError` on dimension mismatch.
   def self.dot_product(a : Array(Float32), b : Array(Float32)) : Float64
     dot_product(as_slice(a), as_slice(b))
   end
 
+  # Computes the inner (dot) product of two equal-length `Array(Float64)` vectors.
+  # Raises `ArgumentError` on dimension mismatch.
   def self.dot_product(a : Array(Float64), b : Array(Float64)) : Float64
     dot_product(as_slice(a), as_slice(b))
   end
@@ -942,7 +1012,15 @@ module VectorDistance
     dot_product(a, b)
   end
 
-  # Computes squared Euclidean distance `sum((a[i] - b[i])^2)` over `Float32` slices.
+  # Computes the `Float64`-accumulating squared Euclidean distance
+  # `sum((a[i] - b[i])^2)` over two equal-length `Float32` slices (AArch64 NEON
+  # FMA accelerated).
+  #
+  # Returns `0.0` for empty slices. Raises `ArgumentError` on dimension mismatch.
+  #
+  # ```
+  # VectorDistance.l2_squared([1.0_f32, 2.0_f32], [4.0_f32, 6.0_f32]) # => 25.0
+  # ```
   def self.l2_squared(a : Slice(Float32), b : Slice(Float32)) : Float64
     n = check_same_dims(a.size, b.size)
     return 0.0 if n == 0
@@ -1028,7 +1106,10 @@ module VectorDistance
     sum
   end
 
-  # Computes squared Euclidean distance `sum((a[i] - b[i])^2)` over `Float64` slices.
+  # Computes squared Euclidean distance `sum((a[i] - b[i])^2)` over two
+  # equal-length `Float64` slices (AArch64 NEON FMA accelerated).
+  #
+  # Returns `0.0` for empty slices. Raises `ArgumentError` on dimension mismatch.
   def self.l2_squared(a : Slice(Float64), b : Slice(Float64)) : Float64
     n = check_same_dims(a.size, b.size)
     return 0.0 if n == 0
@@ -1107,7 +1188,8 @@ module VectorDistance
     sum
   end
 
-  # Computes squared Euclidean distance over mixed `Float32` / `Float64` slices.
+  # Computes squared Euclidean distance over a `Float32` slice and a `Float64`
+  # slice in `Float64` precision. Raises `ArgumentError` on dimension mismatch.
   def self.l2_squared(a : Slice(Float32), b : Slice(Float64)) : Float64
     n = check_same_dims(a.size, b.size)
     return 0.0 if n == 0
@@ -1142,44 +1224,72 @@ module VectorDistance
     sum
   end
 
+  # Computes squared Euclidean distance over a `Float64` slice and a `Float32`
+  # slice in `Float64` precision. Raises `ArgumentError` on dimension mismatch.
   def self.l2_squared(a : Slice(Float64), b : Slice(Float32)) : Float64
     l2_squared(b, a)
   end
 
+  # Computes `Float64`-accumulating squared Euclidean distance over two
+  # equal-length `Array(Float32)` vectors. Raises `ArgumentError` on dimension mismatch.
   def self.l2_squared(a : Array(Float32), b : Array(Float32)) : Float64
     l2_squared(as_slice(a), as_slice(b))
   end
 
+  # Computes squared Euclidean distance over two equal-length `Array(Float64)`
+  # vectors. Raises `ArgumentError` on dimension mismatch.
   def self.l2_squared(a : Array(Float64), b : Array(Float64)) : Float64
     l2_squared(as_slice(a), as_slice(b))
   end
 
-  # Computes Euclidean (L2) distance `sqrt(l2_squared(a, b))`.
+  # Computes Euclidean (L2) distance `sqrt(l2_squared(a, b))` over two
+  # equal-length `Float32` slices. Raises `ArgumentError` on dimension mismatch.
+  #
+  # ```
+  # VectorDistance.l2_distance([1.0_f32, 2.0_f32], [4.0_f32, 6.0_f32]) # => 5.0
+  # ```
   def self.l2_distance(a : Slice(Float32), b : Slice(Float32)) : Float64
     Math.sqrt(l2_squared(a, b))
   end
 
+  # Computes Euclidean (L2) distance `sqrt(l2_squared(a, b))` over two
+  # equal-length `Float64` slices. Raises `ArgumentError` on dimension mismatch.
   def self.l2_distance(a : Slice(Float64), b : Slice(Float64)) : Float64
     Math.sqrt(l2_squared(a, b))
   end
 
+  # Computes Euclidean (L2) distance over a `Float32` slice and a `Float64`
+  # slice. Raises `ArgumentError` on dimension mismatch.
   def self.l2_distance(a : Slice(Float32), b : Slice(Float64)) : Float64
     Math.sqrt(l2_squared(a, b))
   end
 
+  # Computes Euclidean (L2) distance over a `Float64` slice and a `Float32`
+  # slice. Raises `ArgumentError` on dimension mismatch.
   def self.l2_distance(a : Slice(Float64), b : Slice(Float32)) : Float64
     Math.sqrt(l2_squared(a, b))
   end
 
+  # Computes Euclidean (L2) distance over two equal-length `Array(Float32)`
+  # vectors. Raises `ArgumentError` on dimension mismatch.
   def self.l2_distance(a : Array(Float32), b : Array(Float32)) : Float64
     Math.sqrt(l2_squared(as_slice(a), as_slice(b)))
   end
 
+  # Computes Euclidean (L2) distance over two equal-length `Array(Float64)`
+  # vectors. Raises `ArgumentError` on dimension mismatch.
   def self.l2_distance(a : Array(Float64), b : Array(Float64)) : Float64
     Math.sqrt(l2_squared(as_slice(a), as_slice(b)))
   end
 
-  # Computes Manhattan (L1) distance `sum(|a[i] - b[i]|)` over `Float32` slices.
+  # Computes `Float64`-accumulating Manhattan (L1) distance `sum(|a[i] - b[i]|)`
+  # over two equal-length `Float32` slices (AArch64 NEON `fabd` accelerated).
+  #
+  # Returns `0.0` for empty slices. Raises `ArgumentError` on dimension mismatch.
+  #
+  # ```
+  # VectorDistance.l1_distance([1.0_f32, -2.0_f32], [4.0_f32, 2.0_f32]) # => 7.0
+  # ```
   def self.l1_distance(a : Slice(Float32), b : Slice(Float32)) : Float64
     n = check_same_dims(a.size, b.size)
     return 0.0 if n == 0
@@ -1260,7 +1370,10 @@ module VectorDistance
     sum
   end
 
-  # Computes Manhattan (L1) distance `sum(|a[i] - b[i]|)` over `Float64` slices.
+  # Computes Manhattan (L1) distance `sum(|a[i] - b[i]|)` over two equal-length
+  # `Float64` slices (AArch64 NEON `fabd` accelerated).
+  #
+  # Returns `0.0` for empty slices. Raises `ArgumentError` on dimension mismatch.
   def self.l1_distance(a : Slice(Float64), b : Slice(Float64)) : Float64
     n = check_same_dims(a.size, b.size)
     return 0.0 if n == 0
@@ -1334,7 +1447,8 @@ module VectorDistance
     sum
   end
 
-  # Computes Manhattan (L1) distance over mixed `Float32` / `Float64` slices.
+  # Computes Manhattan (L1) distance over a `Float32` slice and a `Float64`
+  # slice in `Float64` precision. Raises `ArgumentError` on dimension mismatch.
   def self.l1_distance(a : Slice(Float32), b : Slice(Float64)) : Float64
     n = check_same_dims(a.size, b.size)
     return 0.0 if n == 0
@@ -1364,14 +1478,20 @@ module VectorDistance
     sum
   end
 
+  # Computes Manhattan (L1) distance over a `Float64` slice and a `Float32`
+  # slice in `Float64` precision. Raises `ArgumentError` on dimension mismatch.
   def self.l1_distance(a : Slice(Float64), b : Slice(Float32)) : Float64
     l1_distance(b, a)
   end
 
+  # Computes `Float64`-accumulating Manhattan (L1) distance over two equal-length
+  # `Array(Float32)` vectors. Raises `ArgumentError` on dimension mismatch.
   def self.l1_distance(a : Array(Float32), b : Array(Float32)) : Float64
     l1_distance(as_slice(a), as_slice(b))
   end
 
+  # Computes Manhattan (L1) distance over two equal-length `Array(Float64)`
+  # vectors. Raises `ArgumentError` on dimension mismatch.
   def self.l1_distance(a : Array(Float64), b : Array(Float64)) : Float64
     l1_distance(as_slice(a), as_slice(b))
   end
@@ -1381,9 +1501,19 @@ module VectorDistance
     l1_distance(a, b)
   end
 
-  # Single-pass 8x-unrolled cosine distance `1.0 - cosine_similarity(a, b)` over `Float32` slices.
-  # Accumulates in full `Float64` precision (using AArch64 NEON FMA when available).
-  # Returns `1.0` when either vector is empty or zero-norm.
+  # Single-pass cosine distance `1.0 - cosine_similarity(a, b)` in `[0.0, 2.0]`
+  # over two equal-length `Float32` slices.
+  #
+  # Accumulates dot product and squared norms in full `Float64` precision
+  # (AArch64 NEON FMA accelerated, with an 8x-unrolled portable fallback).
+  # Returns `1.0` when either vector is empty or has zero L2 norm.
+  # Raises `ArgumentError` on dimension mismatch.
+  #
+  # ```
+  # a = [1.0_f32, 0.0_f32]
+  # b = [0.0_f32, 1.0_f32]
+  # VectorDistance.cosine_distance(a, b) # => 1.0
+  # ```
   def self.cosine_distance(a : Slice(Float32), b : Slice(Float32)) : Float64
     n = check_same_dims(a.size, b.size)
     return 1.0 if n == 0
@@ -1552,7 +1682,11 @@ module VectorDistance
     finalize_cosine_distance(dot, na, nb)
   end
 
-  # Single-pass 4x-unrolled cosine distance `1.0 - cosine_similarity(a, b)` over `Float64` slices.
+  # Single-pass 4x-unrolled cosine distance `1.0 - cosine_similarity(a, b)` in
+  # `[0.0, 2.0]` over two equal-length `Float64` slices.
+  #
+  # Returns `1.0` when either vector is empty or has zero L2 norm.
+  # Raises `ArgumentError` on dimension mismatch.
   def self.cosine_distance(a : Slice(Float64), b : Slice(Float64)) : Float64
     n = check_same_dims(a.size, b.size)
     return 1.0 if n == 0
@@ -1618,7 +1752,11 @@ module VectorDistance
     finalize_cosine_distance(dot, na, nb)
   end
 
-  # Single-pass 4x-unrolled cosine distance over mixed `Float32` / `Float64` slices.
+  # Single-pass 4x-unrolled cosine distance over a `Float32` slice and a
+  # `Float64` slice in `Float64` precision.
+  #
+  # Returns `1.0` when either vector is empty or has zero L2 norm.
+  # Raises `ArgumentError` on dimension mismatch.
   def self.cosine_distance(a : Slice(Float32), b : Slice(Float64)) : Float64
     n = check_same_dims(a.size, b.size)
     return 1.0 if n == 0
@@ -1684,24 +1822,42 @@ module VectorDistance
     finalize_cosine_distance(dot, na, nb)
   end
 
+  # Single-pass cosine distance over a `Float64` slice and a `Float32` slice
+  # in `Float64` precision. Raises `ArgumentError` on dimension mismatch.
   def self.cosine_distance(a : Slice(Float64), b : Slice(Float32)) : Float64
     cosine_distance(b, a)
   end
 
+  # Single-pass cosine distance over two equal-length `Array(Float32)` vectors.
+  # Raises `ArgumentError` on dimension mismatch.
   def self.cosine_distance(a : Array(Float32), b : Array(Float32)) : Float64
     cosine_distance(as_slice(a), as_slice(b))
   end
 
+  # Single-pass cosine distance over two equal-length `Array(Float64)` vectors.
+  # Raises `ArgumentError` on dimension mismatch.
   def self.cosine_distance(a : Array(Float64), b : Array(Float64)) : Float64
     cosine_distance(as_slice(a), as_slice(b))
   end
 
   # Computes cosine similarity `1.0 - cosine_distance(a, b)` in `[-1.0, 1.0]`.
+  #
+  # Returns `0.0` when either vector is empty or has zero L2 norm.
+  # Raises `ArgumentError` on dimension mismatch.
+  #
+  # ```
+  # VectorDistance.cosine_similarity([1.0_f32, 0.0_f32], [1.0_f32, 0.0_f32]) # => 1.0
+  # ```
   def self.cosine_similarity(a, b) : Float64
     1.0 - cosine_distance(a, b)
   end
 
-  # Computes the L2 (Euclidean) norm `sqrt(sum(a[i]^2))` of a `Float32` slice.
+  # Computes the `Float64`-accumulating L2 (Euclidean) norm `sqrt(sum(a[i]^2))`
+  # of a `Float32` slice (AArch64 NEON FMA accelerated). Returns `0.0` if empty.
+  #
+  # ```
+  # VectorDistance.norm([3.0_f32, 4.0_f32]) # => 5.0
+  # ```
   def self.norm(a : Slice(Float32)) : Float64
     n = a.size
     return 0.0 if n == 0
@@ -1775,7 +1931,8 @@ module VectorDistance
     Math.sqrt(sum)
   end
 
-  # Computes the L2 (Euclidean) norm `sqrt(sum(a[i]^2))` of a `Float64` slice.
+  # Computes the L2 (Euclidean) norm `sqrt(sum(a[i]^2))` of a `Float64` slice
+  # (AArch64 NEON FMA accelerated). Returns `0.0` if empty.
   def self.norm(a : Slice(Float64)) : Float64
     n = a.size
     return 0.0 if n == 0
@@ -1845,15 +2002,22 @@ module VectorDistance
     Math.sqrt(sum)
   end
 
+  # Computes the `Float64`-accumulating L2 (Euclidean) norm of an `Array(Float32)`.
   def self.norm(a : Array(Float32)) : Float64
     norm(as_slice(a))
   end
 
+  # Computes the L2 (Euclidean) norm of an `Array(Float64)`.
   def self.norm(a : Array(Float64)) : Float64
     norm(as_slice(a))
   end
 
-  # Returns a unit-length `Array(Float32)` copy of `a` (or all zeros if `norm(a) == 0`).
+  # Returns a unit-length `Array(Float32)` copy of a `Float32` slice, or an
+  # all-zero `Array(Float32)` of the same length when `norm(a) == 0.0`.
+  #
+  # ```
+  # VectorDistance.normalize([3.0_f32, 4.0_f32]) # => [0.6_f32, 0.8_f32]
+  # ```
   def self.normalize(a : Slice(Float32)) : Array(Float32)
     n = norm(a)
     return Array(Float32).new(a.size, 0.0_f32) if n == 0.0
@@ -1861,6 +2025,8 @@ module VectorDistance
     Array(Float32).new(a.size) { |i| (a.to_unsafe[i].to_f64 * inv).to_f32 }
   end
 
+  # Returns a unit-length `Array(Float32)` copy of a `Float64` slice, or an
+  # all-zero `Array(Float32)` of the same length when `norm(a) == 0.0`.
   def self.normalize(a : Slice(Float64)) : Array(Float32)
     n = norm(a)
     return Array(Float32).new(a.size, 0.0_f32) if n == 0.0
@@ -1868,21 +2034,33 @@ module VectorDistance
     Array(Float32).new(a.size) { |i| (a.to_unsafe[i] * inv).to_f32 }
   end
 
+  # Returns a unit-length `Array(Float32)` copy of an `Array(Float32)`, or an
+  # all-zero `Array(Float32)` of the same length when `norm(a) == 0.0`.
   def self.normalize(a : Array(Float32)) : Array(Float32)
     normalize(as_slice(a))
   end
 
+  # Returns a unit-length `Array(Float32)` copy of an `Array(Float64)`, or an
+  # all-zero `Array(Float32)` of the same length when `norm(a) == 0.0`.
   def self.normalize(a : Array(Float64)) : Array(Float32)
     normalize(as_slice(a))
   end
 
-  # Computes Hamming distance (number of differing coordinates) over float slices.
+  # Computes coordinate-wise Hamming distance (number of positions where
+  # `a[i] != b[i]`) over two equal-length `Float32` slices (AArch64 NEON
+  # accelerated). Raises `ArgumentError` on dimension mismatch.
+  #
+  # ```
+  # VectorDistance.hamming_distance([1.0_f32, 0.0_f32, 1.0_f32], [1.0_f32, 1.0_f32, 0.0_f32]) # => 2.0
+  # ```
   def self.hamming_distance(a : Slice(Float32), b : Slice(Float32)) : Float64
     n = check_same_dims(a.size, b.size)
     return 0.0 if n == 0
     hamming_distance_f32_ptr(a.to_unsafe, b.to_unsafe, n).to_f64
   end
 
+  # Computes coordinate-wise Hamming distance over two equal-length `Float64`
+  # slices. Raises `ArgumentError` on dimension mismatch.
   def self.hamming_distance(a : Slice(Float64), b : Slice(Float64)) : Float64
     n = check_same_dims(a.size, b.size)
     return 0.0 if n == 0
@@ -1897,6 +2075,8 @@ module VectorDistance
     cnt.to_f64
   end
 
+  # Computes coordinate-wise Hamming distance over a `Float32` slice and a
+  # `Float64` slice. Raises `ArgumentError` on dimension mismatch.
   def self.hamming_distance(a : Slice(Float32), b : Slice(Float64)) : Float64
     n = check_same_dims(a.size, b.size)
     return 0.0 if n == 0
@@ -1911,25 +2091,40 @@ module VectorDistance
     cnt.to_f64
   end
 
+  # Computes coordinate-wise Hamming distance over a `Float64` slice and a
+  # `Float32` slice. Raises `ArgumentError` on dimension mismatch.
   def self.hamming_distance(a : Slice(Float64), b : Slice(Float32)) : Float64
     hamming_distance(b, a)
   end
 
+  # Computes coordinate-wise Hamming distance over two equal-length
+  # `Array(Float32)` vectors. Raises `ArgumentError` on dimension mismatch.
   def self.hamming_distance(a : Array(Float32), b : Array(Float32)) : Float64
     hamming_distance(as_slice(a), as_slice(b))
   end
 
+  # Computes coordinate-wise Hamming distance over two equal-length
+  # `Array(Float64)` vectors. Raises `ArgumentError` on dimension mismatch.
   def self.hamming_distance(a : Array(Float64), b : Array(Float64)) : Float64
     hamming_distance(as_slice(a), as_slice(b))
   end
 
-  # Computes Chebyshev (L-infinity) distance `max_i |a[i] - b[i]|` over float slices.
+  # Computes Chebyshev (L-infinity) distance `max_i |a[i] - b[i]|` over two
+  # equal-length `Float32` slices (AArch64 NEON accelerated).
+  #
+  # Returns `0.0` for empty slices. Raises `ArgumentError` on dimension mismatch.
+  #
+  # ```
+  # VectorDistance.chebyshev_distance([1.0_f32, -5.0_f32, 2.0_f32], [2.0_f32, 3.0_f32, 0.0_f32]) # => 8.0
+  # ```
   def self.chebyshev_distance(a : Slice(Float32), b : Slice(Float32)) : Float64
     n = check_same_dims(a.size, b.size)
     return 0.0 if n == 0
     chebyshev_distance_f32_ptr(a.to_unsafe, b.to_unsafe, n).to_f64
   end
 
+  # Computes Chebyshev (L-infinity) distance `max_i |a[i] - b[i]|` over two
+  # equal-length `Float64` slices. Raises `ArgumentError` on dimension mismatch.
   def self.chebyshev_distance(a : Slice(Float64), b : Slice(Float64)) : Float64
     n = check_same_dims(a.size, b.size)
     return 0.0 if n == 0
@@ -1945,6 +2140,8 @@ module VectorDistance
     best
   end
 
+  # Computes Chebyshev (L-infinity) distance over a `Float32` slice and a
+  # `Float64` slice. Raises `ArgumentError` on dimension mismatch.
   def self.chebyshev_distance(a : Slice(Float32), b : Slice(Float64)) : Float64
     n = check_same_dims(a.size, b.size)
     return 0.0 if n == 0
@@ -1960,21 +2157,36 @@ module VectorDistance
     best
   end
 
+  # Computes Chebyshev (L-infinity) distance over a `Float64` slice and a
+  # `Float32` slice. Raises `ArgumentError` on dimension mismatch.
   def self.chebyshev_distance(a : Slice(Float64), b : Slice(Float32)) : Float64
     chebyshev_distance(b, a)
   end
 
+  # Computes Chebyshev (L-infinity) distance over two equal-length
+  # `Array(Float32)` vectors. Raises `ArgumentError` on dimension mismatch.
   def self.chebyshev_distance(a : Array(Float32), b : Array(Float32)) : Float64
     chebyshev_distance(as_slice(a), as_slice(b))
   end
 
+  # Computes Chebyshev (L-infinity) distance over two equal-length
+  # `Array(Float64)` vectors. Raises `ArgumentError` on dimension mismatch.
   def self.chebyshev_distance(a : Array(Float64), b : Array(Float64)) : Float64
     chebyshev_distance(as_slice(a), as_slice(b))
   end
 
-  # Dispatches a "smaller is closer" distance metric between two vectors.
+  # Dispatches a "smaller is closer" distance metric between two `Float32` slices.
+  #
   # For `Metric::DotProduct` (`Metric::InnerProduct`), returns `-dot_product(a, b)`
   # so nearest neighbors sort ascending by distance.
+  # Raises `ArgumentError` on dimension mismatch.
+  #
+  # ```
+  # a = [1.0_f32, 0.0_f32]
+  # b = [0.0_f32, 1.0_f32]
+  # VectorDistance.distance(VectorDistance::Metric::Cosine, a, b) # => 1.0
+  # VectorDistance.distance(VectorDistance::Metric::L2, a, b)     # => 1.4142135623730951
+  # ```
   def self.distance(metric : Metric, a : Slice(Float32), b : Slice(Float32)) : Float64
     case metric
     when Metric::Cosine     then cosine_distance(a, b)
@@ -1987,6 +2199,8 @@ module VectorDistance
     end
   end
 
+  # Dispatches a "smaller is closer" distance metric between two `Float64` slices.
+  # Raises `ArgumentError` on dimension mismatch.
   def self.distance(metric : Metric, a : Slice(Float64), b : Slice(Float64)) : Float64
     case metric
     when Metric::Cosine     then cosine_distance(a, b)
@@ -1999,6 +2213,8 @@ module VectorDistance
     end
   end
 
+  # Dispatches a "smaller is closer" distance metric between a `Float32` slice
+  # and a `Float64` slice. Raises `ArgumentError` on dimension mismatch.
   def self.distance(metric : Metric, a : Slice(Float32), b : Slice(Float64)) : Float64
     case metric
     when Metric::Cosine     then cosine_distance(a, b)
@@ -2011,14 +2227,20 @@ module VectorDistance
     end
   end
 
+  # Dispatches a "smaller is closer" distance metric between a `Float64` slice
+  # and a `Float32` slice. Raises `ArgumentError` on dimension mismatch.
   def self.distance(metric : Metric, a : Slice(Float64), b : Slice(Float32)) : Float64
     distance(metric, b, a)
   end
 
+  # Dispatches a "smaller is closer" distance metric between two `Array(Float32)`
+  # vectors. Raises `ArgumentError` on dimension mismatch.
   def self.distance(metric : Metric, a : Array(Float32), b : Array(Float32)) : Float64
     distance(metric, as_slice(a), as_slice(b))
   end
 
+  # Dispatches a "smaller is closer" distance metric between two `Array(Float64)`
+  # vectors. Raises `ArgumentError` on dimension mismatch.
   def self.distance(metric : Metric, a : Array(Float64), b : Array(Float64)) : Float64
     distance(metric, as_slice(a), as_slice(b))
   end
@@ -2035,8 +2257,15 @@ module VectorDistance
   # Vector parsing helpers (pure stdlib)
   # ------------------------------------------------------------------
 
-  # Parses a JSON/bracket-encoded float vector string (e.g. `"[0.1, 0.2, 0.3]"`)
-  # into an `Array(Float64)`.
+  # Parses a JSON/bracket-encoded float vector from raw UTF-8 `bytes`
+  # (e.g. `"[0.1, -2.5, 3e-2]"`) into an `Array(Float64)`.
+  #
+  # Raises `ArgumentError` if the input is missing enclosing brackets, contains
+  # empty elements or trailing commas, or has an unparseable float token.
+  #
+  # ```
+  # VectorDistance.parse_vector_f64("[0.1, -2.5, 3e-2]".to_slice) # => [0.1, -2.5, 0.03]
+  # ```
   def self.parse_vector_f64(bytes : Bytes) : Array(Float64)
     ptr = bytes.to_unsafe
     len = bytes.size
@@ -2101,16 +2330,37 @@ module VectorDistance
     result
   end
 
+  # Parses a JSON/bracket-encoded float vector `String` into an `Array(Float64)`.
+  #
+  # Raises `ArgumentError` on malformed syntax.
+  #
+  # ```
+  # VectorDistance.parse_vector_f64("[0.1, -2.5, 3e-2]") # => [0.1, -2.5, 0.03]
+  # ```
   def self.parse_vector_f64(str : String) : Array(Float64)
     parse_vector_f64(str.to_slice)
   end
 
-  # Parses a JSON/bracket-encoded float vector string into an `Array(Float32)`.
+  # Parses a JSON/bracket-encoded float vector from raw UTF-8 `bytes` into an
+  # `Array(Float32)`.
+  #
+  # Raises `ArgumentError` on malformed syntax.
+  #
+  # ```
+  # VectorDistance.parse_vector_f32("[1.0, 2.5, -3.0]".to_slice) # => [1.0_f32, 2.5_f32, -3.0_f32]
+  # ```
   def self.parse_vector_f32(bytes : Bytes) : Array(Float32)
     parsed = parse_vector_f64(bytes)
     Array(Float32).new(parsed.size) { |i| parsed[i].to_f32 }
   end
 
+  # Parses a JSON/bracket-encoded float vector `String` into an `Array(Float32)`.
+  #
+  # Raises `ArgumentError` on malformed syntax.
+  #
+  # ```
+  # VectorDistance.parse_vector_f32("[1.0, 2.5, -3.0]") # => [1.0_f32, 2.5_f32, -3.0_f32]
+  # ```
   def self.parse_vector_f32(str : String) : Array(Float32)
     parse_vector_f32(str.to_slice)
   end

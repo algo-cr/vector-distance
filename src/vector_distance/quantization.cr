@@ -6,8 +6,21 @@ module VectorDistance
   # Binary, SQ8, and Product Quantization Kernels
   # ------------------------------------------------------------------
 
-  # 1-bit Binary Quantization: packs each coordinate `v[i] >= threshold` into
-  # a single bit inside `ceil(dim / 64)` `UInt64` words (32x compression vs Float32).
+  # 1-bit Binary Quantization: packs each coordinate `vec[i] >= threshold` into
+  # a single bit inside `ceil(vec.size / 64)` `UInt64` words (32x compression vs
+  # `Float32`).
+  #
+  # Returns an empty `Array(UInt64)` for an empty vector.
+  # Raises `ArgumentError` if `vec` contains any `NaN` or infinite values.
+  #
+  # ```
+  # a = [1.0_f32, -2.0_f32, 0.5_f32, -0.1_f32]
+  # b = [0.2_f32, -0.5_f32, -0.1_f32, -3.0_f32]
+  # qa = VectorDistance.quantize_binary(a)
+  # qb = VectorDistance.quantize_binary(b)
+  # hamming = VectorDistance.binary_hamming_distance(qa, qb) # => 1
+  # VectorDistance.binary_cosine_distance(hamming, a.size)   # => ~0.2929
+  # ```
   def self.quantize_binary(vec : Array(Float32) | Slice(Float32), threshold : Float32 = 0.0_f32) : Array(UInt64)
     validate_finite!(vec)
     n = vec.size
@@ -26,7 +39,10 @@ module VectorDistance
     result
   end
 
-  # Fast hardware-popcount Hamming distance between two bit-packed `UInt64` binary codes.
+  # Computes the hardware-popcount Hamming distance (total differing bits)
+  # between two equal-length bit-packed `UInt64` binary codes.
+  #
+  # Raises `ArgumentError` if `a` and `b` have different word counts.
   def self.binary_hamming_distance(a : Slice(UInt64) | Array(UInt64), b : Slice(UInt64) | Array(UInt64)) : Int32
     n = check_same_dims(a.size, b.size)
     pa = a.to_unsafe
@@ -48,22 +64,63 @@ module VectorDistance
     dist
   end
 
-  # Estimates cosine distance in `[0.0, 2.0]` from a binary Hamming distance over `dim` dimensions
-  # via the Goemans-Williamson angular identity: `cos(theta) ≈ cos(pi * hamming / dim)`.
+  # Estimates cosine distance in `[0.0, 2.0]` from a binary Hamming distance
+  # over `dim` dimensions via the Goemans-Williamson angular identity:
+  # `1.0 - cos(pi * hamming_dist / dim)`.
+  #
+  # Returns `1.0` when `dim <= 0`.
   def self.binary_cosine_distance(hamming_dist : Int32, dim : Int32) : Float64
     return 1.0 if dim <= 0
     (1.0 - Math.cos(Math::PI * hamming_dist.to_f64 / dim.to_f64)).clamp(0.0, 2.0)
   end
 
-  # Standalone 8-bit per-dimension affine Scalar Quantizer (`SQ8`: `Float32` -> `Int8`, 4x compression).
+  # Standalone 8-bit per-dimension affine Scalar Quantizer (`SQ8`: `Float32` ->
+  # `Int8`, 4x memory compression).
+  #
+  # During `#train`, records per-dimension `[min, max]` bounds and maps each
+  # coordinate linearly onto `Int8` (`-128..127`), storing precomputed `scales`,
+  # `inv_scales`, and signed `offsets` (`mins[d] + 128.0 * scales[d]`) so that
+  # reconstruction is `x_hat[d] = offsets[d] + code[d] * scales[d]`.
+  #
+  # Supports AArch64 NEON FMA-accelerated asymmetric L2 / dot-product evaluation
+  # as well as low-level `Float32`/`Int16`/`Int8` × `Int8` pointer kernels for
+  # batched query scans.
+  #
+  # ```
+  # vectors = [
+  #   [1.0_f32, 0.0_f32, 2.0_f32, -1.0_f32],
+  #   [0.5_f32, 1.5_f32, -0.5_f32, 0.25_f32],
+  # ]
+  # sq = VectorDistance::ScalarQuantizer.new
+  # sq.train(vectors)
+  # code = sq.encode(vectors[0])
+  # approx = sq.decode(code)
+  # sq.asymmetric_l2_squared(vectors[1], code)
+  # ```
   class ScalarQuantizer
+    # Number of vector dimensions learned during `#train` (`0` before training).
     getter dimension : Int32 = 0
+
+    # Returns `true` after `#train` has completed.
     getter? trained : Bool = false
+
+    # Per-dimension minimum values observed across the training set.
     getter mins : Array(Float32)
+
+    # Per-dimension quantization step sizes `(max[d] - min[d]) / 255.0_f32`
+    # (`0.0_f32` for constant dimensions).
     getter scales : Array(Float32)
+
+    # Per-dimension reciprocal step sizes `1.0_f32 / scales[d]`
+    # (`0.0_f32` for constant dimensions).
     getter inv_scales : Array(Float32)
+
+    # Per-dimension signed reconstruction offsets `mins[d] + 128.0_f32 * scales[d]`
+    # such that `x_hat[d] = offsets[d] + code[d].to_f32 * scales[d]`.
     getter offsets : Array(Float32)
 
+    # Creates an untrained `ScalarQuantizer`. Call `#train` before encoding,
+    # decoding, or evaluating asymmetric distances.
     def initialize
       @mins = [] of Float32
       @scales = [] of Float32
@@ -71,6 +128,10 @@ module VectorDistance
       @offsets = [] of Float32
     end
 
+    # Trains per-dimension affine quantization parameters from `vectors`.
+    #
+    # Raises `ArgumentError` if `vectors` is empty, contains 0-dimensional
+    # vectors, has inconsistent dimensions, or contains any `NaN` or infinite value.
     def train(vectors : Array(Array(Float32))) : Nil
       raise ArgumentError.new("Cannot train ScalarQuantizer on empty vector set") if vectors.empty?
       dim = vectors[0].size
@@ -109,6 +170,10 @@ module VectorDistance
       @trained = true
     end
 
+    # Encodes a full-precision `Float32` vector into an `Array(Int8)` SQ8 code.
+    #
+    # Raises `Error` if the quantizer has not been trained.
+    # Raises `ArgumentError` on dimension mismatch or non-finite values.
     def encode(vec : Array(Float32) | Slice(Float32)) : Array(Int8)
       raise Error.new("ScalarQuantizer must be trained before encoding") unless @trained
       raise ArgumentError.new("Vector dimension mismatch: expected #{@dimension}, got #{vec.size}") unless vec.size == @dimension
@@ -118,6 +183,11 @@ module VectorDistance
       result
     end
 
+    # Zero-allocation pointer encoder: quantizes `dimension` contiguous floats
+    # from `src` into `dst`.
+    #
+    # Performs no bounds or training-state checks; callers must ensure `#trained?`
+    # is `true` and both buffers hold at least `#dimension` elements.
     @[AlwaysInline]
     def encode_into(src : Pointer(Float32), dst : Pointer(Int8)) : Nil
       dim = @dimension
@@ -136,6 +206,10 @@ module VectorDistance
       end
     end
 
+    # Reconstructs an approximate `Array(Float32)` vector from an SQ8 `code`.
+    #
+    # Raises `Error` if the quantizer has not been trained.
+    # Raises `ArgumentError` if `code.size != dimension`.
     def decode(code : Array(Int8) | Slice(Int8)) : Array(Float32)
       raise Error.new("ScalarQuantizer must be trained before decoding") unless @trained
       raise ArgumentError.new("Code dimension mismatch: expected #{@dimension}, got #{code.size}") unless code.size == @dimension
@@ -147,7 +221,11 @@ module VectorDistance
       end
     end
 
-    # Computes asymmetric squared L2 distance between full-precision `query` and SQ8 `code`.
+    # Computes asymmetric squared L2 distance between full-precision `query`
+    # and an SQ8-encoded `code`.
+    #
+    # Raises `Error` if the quantizer has not been trained.
+    # Raises `ArgumentError` if `query` or `code` does not match `#dimension`.
     def asymmetric_l2_squared(query : Array(Float32) | Slice(Float32), code : Array(Int8) | Slice(Int8)) : Float64
       raise Error.new("ScalarQuantizer must be trained before distance evaluation") unless @trained
       raise ArgumentError.new("Query dimension mismatch: expected #{@dimension}, got #{query.size}") unless query.size == @dimension
@@ -155,6 +233,11 @@ module VectorDistance
       asymmetric_l2_squared_ptr(query.to_unsafe, code.to_unsafe)
     end
 
+    # Zero-allocation pointer variant of `#asymmetric_l2_squared` (AArch64 NEON
+    # FMA accelerated with a 4x-unrolled portable fallback).
+    #
+    # Performs no bounds or training-state checks; callers must ensure `#trained?`
+    # is `true` and both pointers reference at least `#dimension` elements.
     @[AlwaysInline]
     def asymmetric_l2_squared_ptr(qptr : Pointer(Float32), cptr : Pointer(Int8)) : Float64
       dim = @dimension
@@ -250,7 +333,11 @@ module VectorDistance
       res
     end
 
-    # Computes asymmetric inner product between full-precision `query` and SQ8 `code`.
+    # Computes asymmetric inner (dot) product between full-precision `query`
+    # and an SQ8-encoded `code`.
+    #
+    # Raises `Error` if the quantizer has not been trained.
+    # Raises `ArgumentError` if `query` or `code` does not match `#dimension`.
     def asymmetric_dot_product(query : Array(Float32) | Slice(Float32), code : Array(Int8) | Slice(Int8)) : Float64
       raise Error.new("ScalarQuantizer must be trained before distance evaluation") unless @trained
       raise ArgumentError.new("Query dimension mismatch: expected #{@dimension}, got #{query.size}") unless query.size == @dimension
@@ -258,6 +345,11 @@ module VectorDistance
       asymmetric_dot_product_ptr(query.to_unsafe, code.to_unsafe)
     end
 
+    # Zero-allocation pointer variant of `#asymmetric_dot_product` (AArch64 NEON
+    # FMA accelerated with a 4x-unrolled portable fallback).
+    #
+    # Performs no bounds or training-state checks; callers must ensure `#trained?`
+    # is `true` and both pointers reference at least `#dimension` elements.
     @[AlwaysInline]
     def asymmetric_dot_product_ptr(qptr : Pointer(Float32), cptr : Pointer(Int8)) : Float64
       dim = @dimension
@@ -668,6 +760,9 @@ module VectorDistance
       {% end %}
     end
 
+    # Fast `Int8` × `Int8` dot product `sum(qi[d].to_i32 * code[d].to_i32)` over
+    # `n` elements using baseline ARMv8.0 NEON `smull`/`smull2` + `sadalp`
+    # (exact for all `Int8` values including `-128 * -128`).
     @[AlwaysInline]
     def self.dot_i8_i8_ptr(qi : Pointer(Int8), code : Pointer(Int8), n : Int32) : Int32
       d = 0
@@ -708,24 +803,65 @@ module VectorDistance
   end
 
   # Product Quantizer (`PQ`): partitions `dimension`-length vectors into `m` equal
-  # subspaces (`sub_dim = dimension // m`) and learns up to `ksub` (<= 256) centroids
-  # per subspace via k-means++ + Lloyd's iterations. Encodes each vector into `m` bytes
-  # (`4 * dimension / m`x compression) and supports fast Asymmetric Distance Computation (ADC).
+  # subspaces (`sub_dim = dimension // m`) and learns up to `ksub` (`1..256`)
+  # centroids per subspace via k-means++ seeding and Lloyd's iterations.
+  #
+  # Encodes each vector into an `m`-byte code (`4 * dimension / m`x compression
+  # vs `Float32`) and supports fast Asymmetric Distance Computation (ADC) via
+  # precomputed L2, inner-product, and L1 lookup tables. When `sub_dim == 4` on
+  # AArch64, training, encoding, and L2/dot ADC table construction use dedicated
+  # NEON SIMD kernels.
+  #
+  # ```
+  # vectors = Array(Array(Float32)).new(64) do |i|
+  #   Array(Float32).new(32) { |d| Math.sin((i + 1) * (d + 1) * 0.1).to_f32 }
+  # end
+  # query = vectors[0]
+  #
+  # pq = VectorDistance::ProductQuantizer.new(m: 8, ksub: 16)
+  # pq.train(vectors)
+  # code = pq.encode(vectors[1])
+  # table = pq.build_l2_table(query)
+  # pq.adc_distance(table, code)
+  # ```
   class ProductQuantizer
+    # Number of equal-width subspaces (also the byte length of each encoded PQ code).
     getter m : Int32
+
+    # Requested maximum number of centroids per subspace (`1..256`).
     getter ksub : Int32
+
+    # Maximum number of Lloyd's refinement iterations executed per subspace during training.
     getter max_iters : Int32
+
+    # Full vector dimensionality learned during `#train` or `#train_contiguous`
+    # (`0` before training).
     getter dimension : Int32 = 0
+
+    # Width of each subspace (`dimension // m`, `0` before training).
     getter sub_dim : Int32 = 0
+
+    # Effective number of centroids per subspace (`min(ksub, training_count)`,
+    # `0` before training).
     getter actual_ksub : Int32 = 0
+
+    # Returns `true` after `#train` or `#train_contiguous` has completed.
     getter? trained : Bool = false
 
-    # Flattened codebook: `m * actual_ksub * sub_dim` Float32s.
+    # Flattened codebook of `m * actual_ksub * sub_dim` `Float32` values.
     # Centroid `(sub, c)` starts at `(sub * actual_ksub + c) * sub_dim`.
     getter codebooks : Array(Float32)
 
     @rng : Random::PCG32
 
+    # Creates an untrained `ProductQuantizer`.
+    #
+    # - `m`: number of subspaces (`>= 1`; training vector dimension must be divisible by `m`)
+    # - `ksub`: maximum centroids per subspace (`1..256`, fitting in one `UInt8` index)
+    # - `max_iters`: maximum Lloyd's iterations per subspace (`>= 1`)
+    # - `seed`: deterministic PRNG seed for k-means++ initialization
+    #
+    # Raises `ArgumentError` if any hyperparameter is out of range.
     def initialize(
       @m : Int32 = 8,
       @ksub : Int32 = 256,
@@ -740,6 +876,10 @@ module VectorDistance
     end
 
     # Trains all `m` sub-quantizer codebooks from `vectors`.
+    #
+    # Raises `ArgumentError` if `vectors` is empty, 0-dimensional, has dimension
+    # not evenly divisible by `#m`, has mismatched vector lengths, or contains
+    # non-finite values.
     def train(vectors : Array(Array(Float32))) : Nil
       raise ArgumentError.new("Cannot train ProductQuantizer on empty vector set") if vectors.empty?
       dim = vectors[0].size
@@ -761,7 +901,12 @@ module VectorDistance
       train_contiguous(bptr, n, dim)
     end
 
-    # Trains all `m` sub-quantizer codebooks from a contiguous `n * dim` `Float32` matrix.
+    # Trains all `m` sub-quantizer codebooks from a contiguous row-major
+    # `n * dim` `Float32` matrix.
+    #
+    # Sets `#actual_ksub` to `min(ksub, n)`.
+    # Raises `ArgumentError` if `n <= 0`, `dim <= 0`, `dim % m != 0`, or any
+    # coordinate is non-finite.
     def train_contiguous(data : Pointer(Float32), n : Int32, dim : Int32) : Nil
       raise ArgumentError.new("Cannot train ProductQuantizer on empty vector set") if n <= 0
       raise ArgumentError.new("Cannot train ProductQuantizer on 0-dim vectors") if dim <= 0
@@ -1188,7 +1333,10 @@ module VectorDistance
       best_c
     end
 
-    # Encodes `vec` into an `m`-byte PQ code.
+    # Encodes `vec` into an `m`-byte PQ code (one centroid index per subspace).
+    #
+    # Raises `Error` if the quantizer has not been trained.
+    # Raises `ArgumentError` on dimension mismatch or non-finite values.
     def encode(vec : Array(Float32) | Slice(Float32)) : Bytes
       raise Error.new("ProductQuantizer must be trained before encoding") unless @trained
       raise ArgumentError.new("Vector dimension mismatch: expected #{@dimension}, got #{vec.size}") unless vec.size == @dimension
@@ -1213,6 +1361,9 @@ module VectorDistance
     end
 
     # Reconstructs an approximate `Float32` vector from an `m`-byte PQ code.
+    #
+    # Raises `Error` if the quantizer has not been trained.
+    # Raises `ArgumentError` if `code.size != m`.
     def decode(code : Bytes) : Array(Float32)
       raise Error.new("ProductQuantizer must be trained before decoding") unless @trained
       raise ArgumentError.new("PQ code length mismatch: expected #{@m}, got #{code.size}") unless code.size == @m
@@ -1289,6 +1440,11 @@ module VectorDistance
       end
     end
 
+    # Allocates and returns a flattened squared-L2 ADC lookup table of length
+    # `m * actual_ksub` for `query`.
+    #
+    # Raises `Error` if the quantizer has not been trained.
+    # Raises `ArgumentError` if `query.size != dimension`.
     def build_l2_table(query : Array(Float32) | Slice(Float32)) : Array(Float32)
       raise Error.new("ProductQuantizer must be trained before building ADC table") unless @trained
       raise ArgumentError.new("Query dimension mismatch: expected #{@dimension}, got #{query.size}") unless query.size == @dimension
@@ -1348,6 +1504,11 @@ module VectorDistance
       end
     end
 
+    # Allocates and returns a flattened inner-product ADC lookup table of length
+    # `m * actual_ksub` for `query`.
+    #
+    # Raises `Error` if the quantizer has not been trained.
+    # Raises `ArgumentError` if `query.size != dimension`.
     def build_dot_table(query : Array(Float32) | Slice(Float32)) : Array(Float32)
       raise Error.new("ProductQuantizer must be trained before building ADC table") unless @trained
       raise ArgumentError.new("Query dimension mismatch: expected #{@dimension}, got #{query.size}") unless query.size == @dimension
@@ -1376,6 +1537,11 @@ module VectorDistance
       end
     end
 
+    # Allocates and returns a flattened L1 (Manhattan) ADC lookup table of
+    # length `m * actual_ksub` for `query`.
+    #
+    # Raises `Error` if the quantizer has not been trained.
+    # Raises `ArgumentError` if `query.size != dimension`.
     def build_l1_table(query : Array(Float32) | Slice(Float32)) : Array(Float32)
       raise Error.new("ProductQuantizer must be trained before building ADC table") unless @trained
       raise ArgumentError.new("Query dimension mismatch: expected #{@dimension}, got #{query.size}") unless query.size == @dimension
@@ -1477,6 +1643,12 @@ module VectorDistance
       {r0, r1, r2, r3}
     end
 
+    # Evaluates the Asymmetric Distance Computation (ADC) sum for an `m`-byte PQ
+    # `code` against a precomputed lookup `table` built by `#build_l2_table`,
+    # `#build_dot_table`, or `#build_l1_table`.
+    #
+    # Raises `Error` if the quantizer has not been trained.
+    # Raises `ArgumentError` if `code.size != m` or `table.size < m * actual_ksub`.
     def adc_distance(table : Array(Float32) | Slice(Float32), code : Bytes) : Float64
       raise Error.new("ProductQuantizer must be trained before ADC evaluation") unless @trained
       raise ArgumentError.new("PQ code length mismatch: expected #{@m}, got #{code.size}") unless code.size == @m
