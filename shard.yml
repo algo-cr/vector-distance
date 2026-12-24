@@ -1,6 +1,5 @@
 name: vector-distance
-version: 0.1.0
-
+version: 1.0.0
 authors:
   - Stephen Belanger
 
@@ -8,6 +7,10 @@ description: |
   Zero-dependency, pure-Crystal vector distance & similarity kernels (Cosine with AArch64 NEON FMA,
   L2, DotProduct/InnerProduct, L1/Manhattan, Hamming, Chebyshev) and quantization primitives
   (1-bit Binary, 8-bit Affine Scalar Quantization SQ8, and Product Quantization PQ with ADC).
+
+homepage: https://github.com/algo-cr/vector-distance
+repository: https://github.com/algo-cr/vector-distance
+documentation: https://algo-cr.github.io/vector-distance
 
 crystal: '>= 1.22.0'
 license: MIT

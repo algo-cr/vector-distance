@@ -40,5 +40,5 @@ require "./vector_distance/quantization"
 # ```
 module VectorDistance
   # Semantic version of the `vector-distance` shard.
-  VERSION = "0.1.0"
+  VERSION = "1.0.0"
 end
